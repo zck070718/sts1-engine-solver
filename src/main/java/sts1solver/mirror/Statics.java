@@ -306,6 +306,48 @@ public final class Statics {
         return dynamicGeneration;
     }
 
+    /** Cached layout fingerprint: one per distinct spec array (arrays are only rebuilt on a change). */
+    private static Spec[] layoutKey;
+    private static long layoutValue;
+
+    /**
+     * B221 (user m00869): fingerprint of WHAT a spec array mirrors -- length, order, field labels and
+     * kinds -- so a world can tell "a field was added/removed" from "the registration counter moved".
+     *
+     * <p>{@code dynamicGeneration} also moves when {@code StaticCalibrate} registers a field for a
+     * probe and unregisters it again right after; that churn leaves the mirrored set byte-for-byte
+     * identical, yet the old generation gate refused every world captured before it, which is why a
+     * paused search could not resume (SolverMod 2026-11-29: generation 58 -> 66 while the layout did
+     * not change at all). Compared only when the generation differs, and cached per array identity,
+     * so the normal path pays nothing.
+     */
+    public static synchronized long layoutIdOf(Spec[] s) {
+        if (s == null) {
+            return 0L;
+        }
+        if (s == layoutKey) {
+            return layoutValue;
+        }
+        long h = 0xcbf29ce484222325L;
+        for (int i = 0; i < s.length; i++) {
+            Spec sp = s[i];
+            h ^= sp.kind.ordinal();
+            h *= 0x100000001b3L;
+            String l = sp.label();
+            for (int j = 0; j < l.length(); j++) {
+                h ^= l.charAt(j);
+                h *= 0x100000001b3L;
+            }
+            h ^= sp.owner == null ? 0 : sp.owner.getName().hashCode();
+            h *= 0x100000001b3L;
+        }
+        h ^= s.length;
+        h *= 0x100000001b3L;
+        layoutKey = s;
+        layoutValue = h;
+        return h;
+    }
+
     /** Test hook (S161): drop every run-time registration so the suite returns to its baseline. */
     public static synchronized void resetDynamicForTest() {
         dynamicSpecs.clear();

@@ -35,6 +35,14 @@ public final class Panel {
 
     /** True while the pointer is over the header's 导出报告 button (1.0.0 feedback request). */
     private static volatile boolean reportHover;
+    /**
+     * m00448 (user m00448 #2): the per-slot potion popup is open, and which row it highlights.
+     *
+     * <p>The 药水 button opens it; each row cycles one slot SMART/FORCE/DISABLED. State lives here (not
+     * in the layout) because it is UI state, and the layout only answers "where".
+     */
+    private static volatile boolean potionMenuOpen;
+    private static volatile int potionMenuHover = -1;
     private static volatile boolean collapsed;
     private static volatile String status = "";
     private static int failures;
@@ -136,6 +144,27 @@ public final class Panel {
                 InputHelper.justClickedLeft = false;
                 sts1solver.diag.BugReport.export();
                 return;
+            }
+            // m00448: the popup is hit-tested BEFORE the grid, so a row can never also press a button
+            // underneath it. A click outside closes it without activating whatever is behind.
+            int menuRows = shown && potionMenuOpen ? sts1solver.Gameplay.potionMenuRows() : 0;
+            int menuHit = menuRows > 0
+                    ? PanelLayout.potionMenuHit(mx, my, menuRows, Settings.WIDTH, Settings.HEIGHT, scale)
+                    : -1;
+            potionMenuHover = menuHit;
+            if (shown && potionMenuOpen && InputHelper.justClickedLeft) {
+                if (menuHit >= 0) {
+                    InputHelper.justClickedLeft = false;
+                    sts1solver.Gameplay.potionRowClick(menuHit);
+                    return;
+                }
+                boolean onPotion = hover >= 0 && "potion".equals(PanelLayout.IDS[hover]);
+                if (!onPotion) {
+                    InputHelper.justClickedLeft = false;
+                    potionMenuOpen = false;
+                    potionMenuHover = -1;
+                    return;
+                }
             }
             if (InputHelper.justClickedLeft && hover >= 0) {
                 InputHelper.justClickedLeft = false;
@@ -316,6 +345,8 @@ public final class Panel {
             sts1solver.Gameplay.toggleAutopilot();
         } else if ("collapse".equals(id)) {
             collapsed = !collapsed;
+            potionMenuOpen = false;
+            potionMenuHover = -1;
         } else if ("seconds".equals(id)) {
             Budget.cycleSeconds();
         } else if ("nodes".equals(id)) {
@@ -323,9 +354,10 @@ public final class Panel {
         } else if ("pace".equals(id)) {
             AutoPace.cycle();
         } else if ("potion".equals(id)) {
-            // P6-12 (user m04782): flip the search's potion policy and save it. The label carries the
-            // live state so a measurement run cannot be mistaken for a normal one.
-            sts1solver.search.Limits.togglePotions();
+            // m00448 (user m00448 #2): the button opens the per-slot menu (STS2's
+            // SolverPotionStrategyPanel). The whole-belt switch is the menu's first row.
+            potionMenuOpen = !potionMenuOpen;
+            potionMenuHover = -1;
         } else if ("growth".equals(id)) {
             // B143 (user m10519): price or ignore out-of-combat gains (gold, max HP, permanent
             // damage, upgrades, potions). Saved in settings.txt; the label carries the live state.
@@ -375,6 +407,11 @@ public final class Panel {
                     }
                 }
                 drawPlanText(sb, font, planLines, scale);
+                // m00448: LAST, so the plan strip (drawn above) can never cover the popup's rows --
+                // a popup under the route text looks clickable where it is not.
+                if (!collapsed && potionMenuOpen) {
+                    drawPotionMenu(sb, font, scale);
+                }
             } finally {
                 font.setColor(oldFont);
                 sb.setColor(oldBatch);
@@ -424,6 +461,33 @@ public final class Panel {
             if (failures++ == 0) {
                 Log.error("panel hidden-tab render failed", t);
             }
+        }
+    }
+
+    /**
+     * m00448 (user m00448 #2): the per-slot potion popup (STS2's SolverPotionStrategyPanel).
+     *
+     * <p>One row per belt slot: "\u69fd1 \u654f\u6377\u836f\u6c34: \u667a\u80fd". Row 0 is the whole belt
+     * (allowed / banned). Clicking a row cycles that slot; the search reads the same state through
+     * PotionPolicy, so what is drawn here is exactly what is searched.
+     */
+    private static void drawPotionMenu(SpriteBatch sb, BitmapFont font, float scale) {
+        int rows = sts1solver.Gameplay.potionMenuRows();
+        float[] r = PanelLayout.potionMenuRect(rows, Settings.WIDTH, Settings.HEIGHT, scale);
+        fill(sb, r[0], r[1], r[2], r[3], 0.05f, 0.07f, 0.10f, 0.94f);
+        stroke(sb, r[0], r[1], r[2], r[3], 0.45f, 0.65f, 0.95f, 0.95f);
+        float rowH = PanelLayout.potionRowHeight(scale);
+        float top = r[1] + r[3] - 5.0f * scale;
+        for (int i = 0; i < rows; ++i) {
+            float y = top - (i + 1) * rowH;
+            boolean on = potionMenuHover == i;
+            if (on) {
+                fill(sb, r[0] + 3.0f * scale, y + 2.0f * scale, r[2] - 6.0f * scale,
+                        rowH - 4.0f * scale, 0.35f, 0.55f, 0.95f, 0.45f);
+            }
+            font.setColor(on ? Color.WHITE : new Color(0.86f, 0.91f, 0.97f, 1.0f));
+            font.draw(sb, sts1solver.Gameplay.potionRowText(i),
+                    r[0] + 10.0f * scale, y + rowH * 0.66f);
         }
     }
 

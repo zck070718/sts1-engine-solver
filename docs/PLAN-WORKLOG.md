@@ -3245,3 +3245,35 @@ user m00005「查看最新日志，分析内存占用过大的原因」→ m0043
 
 文档：`docs/PLAN-BUGS.md` 的 `## B219` 已加「实现记录」表；`docs/PLAN.md` 板块表 B219 行状态改为「已发布 1.0.19，待用户实机验收」。
 
+
+### 2026-11-29 B220：停止=暂停可续算 / 药水逐瓶三态 / 删除结束回合闸门（user m00005、m00445、m00448、m00518）
+
+三件实机反馈一起改。任务表 `docs/PLAN-P8.md`，根因与逐条改法 `docs/PLAN-BUGS.md ## B220`。
+
+- **B220-1 停/续**：`Solver.Session.finish(boolean complete)` 拆出「快照」与「收尾」；`converged()`（前沿干/证胜/层上限）才算算完，stop/time/nodes 一律 `paused` 并保留 frontier（`resume(extra)` 还回空闲墙钟、加预算、平移余下 rung 的 deadline）。`PotionTieredSession`/`PortfolioSession`/`QuickSession` 逐层转发。Gameplay 新增 `parked/parkedDigest/parkedPlayer`：同 stable digest + 同 player + 仍在战斗 ⇒ 再点「计算」续算一整份预算（日志 `quick search: RESUMED`），否则释放重开；暂停快照**不写 PlanCache**（算完的才永久缓存）。按 m00518 澄清，暂停时仍采纳**已打完**的最优世界线作快照，半截线不会成为 `plan`。
+- **B220-2 药水**：新增 `search/PotionPolicy.java`（SMART/FORCE/DISABLED，settings `potions.directive.<slot>=<id>:<MODE>`，id 不符视为过期）；`Limits` 三处读写 + `potionsLabel()` 三态；`Legal` 逐槽 `allowsUse`；`Solver.Session` 记 `mustUse` 并在两处 best 更新 + `provenOptimal` 处校验、`finish` 写 `Result.forcedUnsatisfied`；`PlanCache.key` 带 `cacheTag()`。强制不满足 ⇒ 不采纳、不缓存、状态行「按当前强制药水设置无解」。面板：`PanelLayout.potionMenuRect/Hit` + `Panel.potionMenuOpen`，药水按钮开弹层（第 0 行整带允许/禁用，其后逐槽三态），网格仍是 10 键。
+- **B220-3 结束回合**：`decideEndTurnRisk` 自动模式不再 STOP（未知/低血/致死一律 WARN 或 ALLOW，删 `executeStepInternal` 的 STOP 分支），风险写进 `riskNote` 并在面板显示；手动致死仍二次确认。`pollPending` 新增只记日志的 `endturn-latch`（4s 限流，带 queued/ending/singleTarget/relicView/screen/turn/settled），用于下次定位是真闩锁还是慢帧。
+- **B220-4 缓存释放（m00796 追加）**：`PlanCache.retain(stateDigest)` 只保留当前局面的 key（日志 `dropped N entries of other positions`）；`Gameplay.startQuickSolve` 用 `lastSolveDigest` 判局面是否变化，变了才 retain（**SL 回同一局面 digest 相同，不释放**）。另查得真正的无界项是停放现场：`Limits.parkTtlMs()`（`search.parkTtlSeconds` 默认 600）+ `maintainParked()` 在 `boardStamp()` 变化或超时时 `releaseParked`。面板缓存本就阈值清空，无需改。
+- **构建**：`tools\build.ps1` → 150 源文件、574 entries、**1,355,218 B**、BUILD OK（含缓存释放与 B221 修复）。安装：先报 REFUSING，实为沙盒拒绝写 `D:\Steam`（无 java 进程、`File.Open` 抛访问被拒绝），提权后 `INSTALL OK`（sha256 `96F4E472…EEF19`，旧 jar）。后重跑。**未跑门禁**（用户自测口径）。
+- **代价/风险**：暂停期常驻一份搜索树（单份，局面变/换玩家/离战即释放）；`resume` 幂等防预算叠加；强制药水口径变严（宁可报无解）；自动模式不再因低血停（用户明确要求），致死只提示。面板新增一行风险提示与一层药水弹层。
+### 2026-11-29 B221：停止后再点「计算」= 从零重搜（user m00869）
+
+用户实测 B220 后反馈：其余三项正常，唯独「停止 → 同局面再点计算」是重新开始。取证 `C:\Users\YOKI\sts1-engine-solver\solver.log` 17:59 一段：`PAUSED … tree kept` → `RESUMED round=1` → 同毫秒 `ERROR quick search failed`，`IllegalStateException: this world was captured before a run-time static registration (58 -> 66)`。
+
+- **根因**：`startQuickSolve` 在 `canResumeParked` 之前跑 `StaticCalibrate.beforeSearch()`；校准 register→unregister 让 `dynamicGeneration` 每候选 +2（网表字段数始终 13 未变），而 `World.install` 只比 generation ⇒ 停放树第一帧被拒装、`releaseParked`，只能新搜。
+- **改法**：①`Gameplay.startQuickSolve` 把校准整块移到续算/释放分支之后（只对新搜索校准），`Digest.ofCurrent()` 提前；②`mirror/Statics.java` 新增 `layoutIdOf(Spec[])`（按数组身份缓存的 FNV-1a 布局指纹：kind/label/owner/长度）；③`mirror/World.java` 记 `staticsLayout`，`install()` 改为「generation 变了但布局指纹相同 ⇒ 放行 + `warnEvery statics-churn`；布局不同才抛」。
+- **构建/安装**：`toolsuild.ps1` → 150 源文件、574 entries、**1,355,218 B**、BUILD OK；`toolsinstall.ps1 -SkipBuild` → `INSTALL OK`，sha256 `6D87C013C03F19E0B4B59FF458F88542B4258E91A21F8E37E0DE54E970DB47F9`（游戏未运行，未提权）。
+- **代价/风险**：仅计数器变动多一次指纹计算（缓存命中为常数）；暂停期间若真新增字段，续算仍失败并释放现场 → 退化为新搜索，不会给错答案。
+- **验收**：同局面停止→再点，面板「继续计算中…（第 N 轮，本轮 +Ns）」，日志 `PAUSED`→`RESUMED` 且无 `quick search failed`。
+
+### 2026-11-29 B222：药水策略是否参与搜索 / 改策略为何不重算（user m01003）
+
+用户两问：①检查药水设置有没有被正确调用；②改完药水设置再点「计算」为什么没有重新开始，策略有没有改变局面。
+
+- **审计**：`Legal:90-109` 逐槽 `PotionPolicy.allowsUse`（DISABLED 生效）；`Solver:4775/5281/5679` 的 `mustUse/forcedOk/forcedUnsatisfied` 都在；`Gameplay` 四处缓存键都带 `cacheTag()`，命中也校验 `forcedUnsatisfied`。**设置本身没被漏读。**
+- **Q2 根因**：`canResumeParked` 只比 digest（局面），不看策略 ⇒ 改策略后点「计算」走 `RESUMED` 旧树（旧 `mustUse`），且续算分支用当前策略重建 `quickCacheKey`，`finishQuick` 把旧策略答案写进新键。
+- **Q1 真缺陷**：`PotionTieredSession.merge()/better()` 只比 net，tier 0（不喝药）net 最优但违反 FORCE ⇒ 合规 tier 1 被丢，误报「无解」；`tierDone/cellDone` 提前收工也没看 `forcedUnsatisfied`。
+- **改法**：`Gameplay.parkedPolicy` + `canResumeParked` 比对 + `releaseParked` 清空；新增 `afterPotionPolicyChange()`（释放停放树，运行中则 `quickRestartRequested + stopQuickSolve`），`potionRowClick` 两分支调用；`better()` 先比 `forcedUnsatisfied`，两处提前收工加 `&& !r.forcedUnsatisfied`。详见 `PLAN-P8.md` P8-6、`PLAN-BUGS.md ### B222`。
+- **构建/安装**：`tools\build.ps1` → 150 源文件、574 entries、**1,355,450 B**、BUILD OK；`tools\install.ps1 -SkipBuild` → `INSTALL OK`，sha256 `2A50178400373A67028B68471E1E78B73D14D34093A8E434AD5495C5B1EB9879`。**未跑门禁**（用户自测口径）。上两条 B220/B221 条目里的 1,355,218 B 与 `6D87…` 已由本条目取代。
+- **代价/风险**：策略仍不进 digest（它不是局面），靠停放标签与缓存键兜底；改策略会丢弃已暂停的树（正确性要求）；deep 搜索不受 `afterPotionPolicyChange` 影响；FORCE 的 tier 0 预算仍浪费；强制瓶数 > tier 上限时如实报无解。
+- **验收**：设置一瓶 FORCE → 再点「计算」→ 日志先 `RELEASED … the potion policy changed` 再新开 `quick search`，面板不再是旧线；若该瓶可喝，计划里出现它且不报「无解」。

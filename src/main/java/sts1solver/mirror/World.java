@@ -27,6 +27,8 @@ public final class World {
     private final Statics.Spec[] specs;
     /** B109: the registration generation this world was captured in; a stale one cannot install. */
     private final int staticsGeneration;
+    /** B221: fingerprint of what this world mirrors, to survive registration churn (see install()). */
+    private final long staticsLayout;
     private Object[] cells;
     private Object[] live;
     private boolean installed;
@@ -37,6 +39,7 @@ public final class World {
     private World(Statics.Spec[] specs) {
         this.specs = specs;
         this.staticsGeneration = Statics.generation();
+        this.staticsLayout = Statics.layoutIdOf(specs);
         this.cells = new Object[specs.length];
     }
 
@@ -213,10 +216,23 @@ public final class World {
         // B109: this world holds a COPY of the spec array. If a run-time registration happened after
         // it was captured, installing it would silently leave the new field unmirrored -- refuse
         // loudly instead, and let the caller capture a fresh world.
-        if (this.staticsGeneration != Statics.generation()) {
-            throw new IllegalStateException("this world was captured before a run-time static"
-                    + " registration (" + this.staticsGeneration + " -> " + Statics.generation()
-                    + "); capture a new world from the live game");
+        int genNow = Statics.generation();
+        if (this.staticsGeneration != genNow) {
+            // B221 (user m00869): StaticCalibrate registers a field for a probe and unregisters it
+            // again, which moves the counter twice per candidate while the mirrored set stays
+            // identical. Refusing then broke every resume (the parked tree died on its first
+            // install). Only a DIFFERENT layout -- a field actually added, removed, reordered or
+            // re-kinded -- still refuses, because that is the case where installing would leave
+            // something unmirrored.
+            long layoutNow = Statics.layoutIdOf(Statics.specs());
+            if (this.staticsLayout != layoutNow) {
+                throw new IllegalStateException("this world was captured before a run-time static"
+                        + " registration (" + this.staticsGeneration + " -> " + genNow
+                        + "); capture a new world from the live game");
+            }
+            Log.warnEvery("statics-churn", 30000L,
+                    "statics: the registration counter moved (" + this.staticsGeneration + " -> "
+                            + genNow + ") but the mirrored layout is identical -- installing anyway");
         }
         // A window that was opened and never closed would leave the game on the stand-in mixer (dead
         // music) and on a redirected save file. Recover here, before this install takes over.

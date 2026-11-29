@@ -3502,6 +3502,18 @@ public final class Solver {
         public final boolean completeVictory;
 
         /**
+         * m00448: this answer is a pause snapshot -- the best COMPLETE line found so far, with the tree
+         * still alive. The panel marks it "未算完，点「计算」继续"; it is never cached as a final answer.
+         */
+        public boolean pausedSnapshot;
+
+        /**
+         * m00448 (user m00448 #2): the line does not drink every potion the per-slot policy marked
+         * FORCE. "Missing forced potions" is reported as no solution, never silently downgraded.
+         */
+        public boolean forcedUnsatisfied;
+
+        /**
          * P2-8: the win provably cannot be improved -- zero HP lost and no potion spent on the
          * winning line. The reference calls this `IsProvenZeroDamageRoute`
          * (CombatSolver-main `src\Search\CombatSearchCoordinator.cs:730-740`) and stops refining
@@ -4520,7 +4532,8 @@ public final class Solver {
         /** B177 (user m23168): not final -- a widening rung raises the beam inside this session. */
         private int beamWidth;
         private final int maxLayer;
-        private final long budgetMs;
+        /** m00448: not final -- a resumed job is handed a whole new budget (resume()). */
+        private long budgetMs;
         /** B177: not final -- every rung gets its own node cap on top of the nodes already run. */
         private int maxNodes;
         private final int bandOffset;
@@ -4565,8 +4578,24 @@ public final class Solver {
         private boolean frontierDead;
         private boolean done;
         private boolean finished;
+        /**
+         * m00448 (user m00448 #1): the job was STOPPED or ran out of budget with work left. The search
+         * tree (frontier, best line, root clone) is kept alive so the next 「计算」 press resumes here
+         * instead of starting over, and the best COMPLETE line is still handed out as a snapshot.
+         */
+        private boolean paused;
+        /** m00448: when the pause started, so the resumed budget is not billed for the idle span. */
+        private long pausedAt;
+        /** m00448: the snapshot was taken for this pause already (finish(false) runs once). */
+        private boolean snapshotTaken;
         private Result result;
         private final Set<String> seen = new HashSet<String>();
+        /**
+         * m00448 (user m00448 #2): potion ids this line MUST drink (per-slot FORCE). Read once here,
+         * never per node: this is walked on every candidate the beam accepts and the search expands
+         * tens of thousands of nodes. Empty (the normal case) makes every check a no-op.
+         */
+        private final Set<String> mustUse;
         /** B177: not final -- reset per rung (see {@link #widenToNextRung}). */
         private int nodeBudget;
         private int expansionsThisLayer;
@@ -4743,6 +4772,7 @@ public final class Solver {
             // B176: the root is captured from a finished board by definition.
             node.positionKey = Solver.positionKey(this.startDigest, true);
             this.frontier.add(node);
+            this.mustUse = PotionPolicy.mustUse();
         }
 
         public boolean finished() {
@@ -4952,6 +4982,13 @@ public final class Solver {
             if (this.finished) {
                 return true;
             }
+            if (this.paused) {
+                // m00448: a paused job waits for resume(); it is NOT done, so the caller must not treat
+                // it as finished. Returning false here is what lets Gameplay park it instead of
+                // dropping the search tree (which was why a second 「计算」 press re-ran the whole
+                // search, or came back as a cache hit of the stop snapshot).
+                return false;
+            }
             long sliceStart = System.nanoTime();
             long l2 = System.currentTimeMillis() + Math.max(4L, l);
             Driver.begin();
@@ -4976,7 +5013,11 @@ public final class Solver {
                 // B177 (user m23168): a rung ending is not a search ending. Widen in place and keep
                 // the frontier/layer this session already reached; only the last rung finishes.
                 if (!this.widenToNextRung()) {
-                    this.finish();
+                    // m00448 (user m00448 #1): a stop or an exhausted budget is a PAUSE, not an ending.
+                    // The snapshot (the best complete line) is still built and handed out, exactly as
+                    // before -- but the tree stays alive so the next press continues from here.
+                    // Only a converged search (dry frontier, proven win, layer cap) is final.
+                    this.finish(this.converged());
                 }
             }
             return this.finished;
@@ -5234,7 +5275,11 @@ public final class Solver {
                 // B173 (user m21300): the in-rung best is still picked by the raw score -- the net
                 // number is only what the panel prints and what the cross-rung merge compares. Trying
                 // to rank by it dropped the board terms and picked zero-damage zero-turn stubs.
-                if (n3 > this.best.score) {
+                // m00448: a line that skips a FORCED potion is not a candidate. Rejecting it here (not
+                // only at the end) keeps the search looking for a line that does satisfy the policy
+                // instead of settling on the best non-compliant one.
+                boolean forcedOk = PotionPolicy.satisfied(this.mustUse, arrayList);
+                if (forcedOk && n3 > this.best.score) {
                     this.best = node3;
                     this.bestEscaped = choice.escaped && !choice.win && EscapePolicy.mayRecommendEscape();
                 }
@@ -5244,14 +5289,16 @@ public final class Solver {
                     // of extra loot wins -- and the panel's net number legitimately goes up with it.
                     // That is intended: user m21969 (2026-11-10) rejected ranking wins by net HP, and
                     // the net number stays free of the loot term (m21803) so it never reads as "free".
-                    if (!this.best.win || n3 > this.best.score) {
+                    if (forcedOk && (!this.best.win || n3 > this.best.score)) {
                         this.best = node3;
                     }
                     this.reason = "win";
                     if (this.bestWinLayer < 0) {
                         this.bestWinLayer = this.layer + 1;
                     }
-                    if (n == 0 && n2 == 0) {
+                    // m00448: "proven optimal" is a claim about the BEST line; a win that skipped a
+                    // forced potion is not the best line, so it must not stop the search early.
+                    if (forcedOk && n == 0 && n2 == 0) {
                         this.provenOptimal = true;
                     }
                 }
@@ -5505,8 +5552,59 @@ public final class Solver {
             return true;
         }
 
-        private void finish() {
+        /**
+         * m00448: did this job actually finish its work? A dry frontier, a proven win or the layer cap
+         * are endings; a stop request and a spent time/node budget are not.
+         */
+        private boolean converged() {
+            return this.frontierDead || "win".equals(this.reason) || "layers".equals(this.reason);
+        }
+
+        /** m00448: true while the job waits for {@link #resume(long)} (the tree is still alive). */
+        public boolean paused() {
+            return this.paused;
+        }
+
+        /**
+         * m00448 (user m00448 #1): continue a paused job with a fresh budget.
+         *
+         * <p>The idle span is handed back (the deadlines are measured from {@link #startedAt}) and
+         * every remaining rung gets the extra milliseconds, so "继续" means a whole new round, not the
+         * crumbs of the old one. Idempotent: a second call while running does nothing.
+         */
+        public boolean resume(long extraMs) {
+            if (this.finished || !this.paused) {
+                return false;
+            }
+            long now = System.currentTimeMillis();
+            long idle = Math.max(0L, now - this.pausedAt);
+            this.paused = false;
+            this.snapshotTaken = false;
+            this.done = false;
+            this.stopRequested = false;
+            this.reason = "layers";
+            this.startedAt += idle;
+            if (extraMs > 0L) {
+                this.budgetMs += extraMs;
+                if (this.rungDeadlines != null) {
+                    for (int i = Math.max(0, this.rung); i < this.rungDeadlines.length; ++i) {
+                        this.rungDeadlines[i] += extraMs;
+                    }
+                }
+            }
+            this.parkedCapMs = -1L;
+            this.parkedSpentMs = 0L;
+            Log.info("resume (m00448): +" + extraMs + "ms layer=" + this.layer + " nodes=" + this.nodes
+                    + " frontier=" + this.frontier.size()
+                    + " best=" + (this.best == null ? 0 : this.best.path.size()) + " steps");
+            return true;
+        }
+
+        private void finish(boolean complete) {
             if (this.finished) {
+                return;
+            }
+            if (!complete && this.snapshotTaken) {
                 return;
             }
             boolean bl = false;
@@ -5575,6 +5673,14 @@ public final class Solver {
             this.result.planFailedAt = failedAt;
             this.result.planFailedOn = failedOn;
             this.result.planRequested = list.size();
+            // m00448 (user m00448 #2): a line that never drinks a forced potion is not an answer.
+            // Said out loud here; Gameplay turns it into "no solution under the current policy"
+            // instead of quietly showing an ordinary line as if the policy had been obeyed.
+            this.result.forcedUnsatisfied = !PotionPolicy.satisfied(this.mustUse, list);
+            if (this.result.forcedUnsatisfied) {
+                Log.info("forced potions (m00448): the best line does not drink "
+                        + this.mustUse + " -- reported as no solution under the current policy");
+            }
             if (!verified) {
                 Log.warn("the printed line is shorter than the one the search found (replayed "
                         + (list4 == null ? 0 : list4.size()) + " of " + list.size() + " steps, first failure at "
@@ -5613,7 +5719,20 @@ public final class Solver {
                         + " samples=" + Solver.promotionCostSamples()
                         + " budgetLeftMs=" + Math.max(0L, this.budgetMs - (System.currentTimeMillis() - this.startedAt)));
             }
-            this.finished = true;
+            if (complete) {
+                this.finished = true;
+            } else {
+                // m00448: the snapshot is a display answer, not the end of the job. QuickSession /
+                // Gameplay park this object and resume() clears the flag.
+                this.paused = true;
+                this.pausedAt = System.currentTimeMillis();
+                this.snapshotTaken = true;
+                this.result.pausedSnapshot = true;
+                Log.info("paused (m00448): reason=" + this.reason + " layer=" + this.layer
+                        + " nodes=" + this.nodes + " frontier=" + this.frontier.size()
+                        + " steps=" + this.result.plan.size()
+                        + " lineFinished=" + this.result.lineFinished);
+            }
         }
     }
 
@@ -5629,7 +5748,8 @@ public final class Solver {
             return p[p.length - 1][0];
         }
         private final World root;
-        private final long budgetMs;
+        /** m00448: not final -- resume() grants the job another round of budget. */
+        private long budgetMs;
         private final int maxNodes;
         private PotionTieredSession current;
         private volatile boolean stopRequested;
@@ -5655,6 +5775,24 @@ public final class Solver {
             if (session != null) {
                 session.requestStop();
             }
+        }
+
+        /** m00448: the job is paused (its tree is alive), waiting for {@link #resume(long)}. */
+        public boolean paused() {
+            return this.current != null && this.current.paused();
+        }
+
+        /** m00448: continue a paused ladder with a fresh budget. */
+        public boolean resume(long extraMs) {
+            if (this.finished || this.current == null || !this.current.paused()) {
+                return false;
+            }
+            if (extraMs > 0L) {
+                this.budgetMs += extraMs;
+            }
+            // Same reason as PotionTieredSession.resume: advance() re-arms the stop on every slice.
+            this.stopRequested = false;
+            return this.current.resume(extraMs);
         }
 
         public int nodes() {
@@ -5757,6 +5895,10 @@ public final class Solver {
         public boolean advance(long l) {
             if (this.finished) {
                 return true;
+            }
+            if (this.current != null && this.current.paused()) {
+                // m00448: paused, not done -- resume() is the only way forward.
+                return false;
             }
             if (this.current == null) {
                 int[][] profiles = Solver.portfolioProfiles();

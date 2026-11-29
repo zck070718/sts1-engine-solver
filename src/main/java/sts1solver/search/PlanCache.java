@@ -83,6 +83,35 @@ public final class PlanCache {
         }
     }
 
+    /**
+     * m00448 (user m00796): drop every entry that belongs to a DIFFERENT position.
+     *
+     * <p>The cache is already bounded (64 FIFO), so this is not about unbounded growth; it is about
+     * not keeping answers for boards that are gone. Once the position changed, an old plan can never
+     * be asked for again -- except after a save-scum or an undo, and both restore the SAME digest,
+     * which is exactly what this method keeps (user m00796: "sl 不算").
+     *
+     * @return how many entries were dropped
+     */
+    public static synchronized int retain(String stateDigest) {
+        String stable = stateDigest == null ? "" : sts1solver.mirror.Digest.stable(stateDigest);
+        String marker = "|" + stable + "|";
+        int dropped = 0;
+        java.util.Iterator<String> it = CACHE.keySet().iterator();
+        while (it.hasNext()) {
+            String k = it.next();
+            if (!k.contains(marker)) {
+                it.remove();
+                ++dropped;
+            }
+        }
+        if (dropped > 0) {
+            Log.info("plan cache (m00448): dropped " + dropped
+                    + " entries of other positions, kept=" + CACHE.size());
+        }
+        return dropped;
+    }
+
     public static synchronized void clear() {
         CACHE.clear();
     }

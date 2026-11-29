@@ -1,6 +1,7 @@
 package sts1solver.search;
 
 import sts1solver.mirror.World;
+import sts1solver.util.Log;
 
 /**
  * P2-9: the F8 quick solve as a slice-able job.
@@ -28,7 +29,8 @@ public final class QuickSession {
     private static final int NARROW_BEAM = 10;
 
     private final World root;
-    private final long budgetMs;
+    /** m00448: not final -- resume() hands the job a whole new round of budget. */
+    private long budgetMs;
     private final boolean narrowDeep;
     /** B119: not final -- a paused span is handed back instead of being billed to the budget. */
     private long startedAt = System.currentTimeMillis();
@@ -45,6 +47,16 @@ public final class QuickSession {
     /** B171: the ladder, cached once per job (ascending, first widening rung first). */
     private int[] beams;
     private boolean finished;
+    /**
+     * m00448 (user m00448 #1): the job stopped (or ran out of budget) with work left. The tree stays
+     * alive in {@code session}/{@code portfolio} and {@link #resume(long)} continues it; {@link #best}
+     * holds the pause snapshot (the best complete line), so the panel still hands out an answer.
+     */
+    private boolean paused;
+    private long pausedAt;
+    /** m00448: milliseconds granted by 继续 presses (panel: "本轮 +Ns"). */
+    private long extraMs;
+    private int resumeCount;
     private volatile boolean stopRequested;
 
     // Heartbeat: when the node counter last moved. A long stall means the engine is stuck inside one
@@ -72,6 +84,63 @@ public final class QuickSession {
 
     public boolean finished() {
         return this.finished;
+    }
+
+    /** m00448: paused with its tree alive -- the next 计算 continues instead of re-searching. */
+    public boolean paused() {
+        return this.paused;
+    }
+
+    /** m00448: how many 继续 presses this job has had. */
+    public int resumeCount() {
+        return this.resumeCount;
+    }
+
+    /** m00448: budget granted by those presses, for the status line. */
+    public long extraGrantedMs() {
+        return this.extraMs;
+    }
+
+    /**
+     * m00448 (user m00448 #1): continue a paused job with a whole new budget.
+     *
+     * <p>The idle span is handed back to the job's own clock (otherwise the first slice would already
+     * be over budget), and the extra milliseconds go to the running pass -- the tree, the frontier and
+     * every node already expanded are kept.
+     */
+    public boolean resume(long extraBudgetMs) {
+        if (this.finished || !this.paused) {
+            return false;
+        }
+        long now = System.currentTimeMillis();
+        long idle = Math.max(0L, now - this.pausedAt);
+        long extra = Math.max(0L, extraBudgetMs);
+        // Resume the tree FIRST: if it refuses (a job that already converged, or one whose child
+        // finished while it was parked), this object must stay paused, otherwise advance() would sit
+        // on a paused child forever with no paused() flag to tell the panel to stop showing progress.
+        boolean ok = false;
+        if (this.session != null) {
+            ok = this.session.resume(extra);
+        }
+        if (this.portfolio != null) {
+            ok = this.portfolio.resume(extra);
+        }
+        if (!ok) {
+            Log.warn("quick resume (m00448): the tree refused to resume; the job stays paused");
+            return false;
+        }
+        this.paused = false;
+        this.stopRequested = false;
+        this.startedAt += idle;
+        if (this.lastProgressAt != 0L) {
+            this.lastProgressAt = now;
+        }
+        this.budgetMs += extra;
+        this.extraMs += extra;
+        ++this.resumeCount;
+        Log.info("quick resume (m00448): +#" + this.resumeCount + " +" + extra + "ms totalBudget="
+                + this.budgetMs + "ms");
+        return true;
     }
 
     public Solver.Result result() {
@@ -313,6 +382,9 @@ public final class QuickSession {
         if (this.finished) {
             return true;
         }
+        if (this.paused) {
+            return false;
+        }
         if (!this.narrowDeep) {
             if (this.portfolio == null) {
                 this.portfolio = new Solver.PortfolioSession(this.root, this.budgetMs, 0);
@@ -321,6 +393,14 @@ public final class QuickSession {
                 this.portfolio.requestStop();
             }
             if (!this.portfolio.advance(sliceMs)) {
+                if (this.portfolio.paused()) {
+                    // m00448: a pause still hands out the best COMPLETE line (the old stop behaviour),
+                    // it just is not the end of the job.
+                    this.best = this.portfolio.result();
+                    this.stampTotals();
+                    this.paused = true;
+                    this.pausedAt = System.currentTimeMillis();
+                }
                 return false;
             }
             this.best = this.portfolio.result();
@@ -341,6 +421,12 @@ public final class QuickSession {
             this.session.requestStop();
         }
         if (!this.session.advance(sliceMs)) {
+            if (this.session.paused()) {
+                this.best = this.session.result();
+                this.stampTotals();
+                this.paused = true;
+                this.pausedAt = System.currentTimeMillis();
+            }
             return false;
         }
         this.best = this.session.result();

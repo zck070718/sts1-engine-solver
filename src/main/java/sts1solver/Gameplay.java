@@ -27,6 +27,7 @@ import sts1solver.search.BossSplit;
 import sts1solver.search.EscapePolicy;
 import sts1solver.search.GrowthCredit;
 import sts1solver.search.PlanCache;
+import sts1solver.search.PotionPolicy;
 import sts1solver.search.PostCombatHealing;
 import sts1solver.search.Solver;
 import sts1solver.ui.AutoPace;
@@ -40,6 +41,14 @@ public final class Gameplay {
     private static Solver.Result plan;
     private static int step;
     private static String status;
+    /**
+     * m00448 (user m00448 #4): the end-turn risk prediction, kept on screen as a warning row.
+     *
+     * <p>The gate no longer stops the autopilot, so the prediction has to be visible somewhere or the
+     * player cannot tell "it ignored the risk" from "it never predicted one". Empty when there is
+     * nothing to say; replaced on the next end-turn step.
+     */
+    private static String riskNote = "";
     private static int drift;
     private static int renderRepairs;
     private static String renderRepairDetail;
@@ -209,6 +218,40 @@ public final class Gameplay {
     private static String quickCacheKey;
     private static long quickStartedAt;
     private static final int QUICK_SLICE_MS = 40;
+    /**
+     * m00448 (user m00448 #1): the stopped job, kept alive instead of thrown away.
+     *
+     * <p>A stop used to be final: the job was finished, cached and released, so pressing 计算 again
+     * came back as "缓存命中" and the only way to see a new search was to change the board. Now the
+     * stopped job parks here with its frontier, and the next press RESUMES it for a whole new budget.
+     *
+     * <p>{@code parkedDigest} is the board it was started from (a changed board invalidates the tree)
+     * and {@code parkedPlayer} is the player object, so a save-scum (which replaces the player) cannot
+     * resume a tree captured from the old one.
+     */
+    private static sts1solver.search.QuickSession parked;
+    private static String parkedDigest;
+    private static Object parkedPlayer;
+    /**
+     * m00448 (user m00796): a cheap board stamp taken when the job was parked.
+     *
+     * <p>A paused job keeps its whole frontier in memory (every node carries a cloned world), so it
+     * must not survive the board it belongs to. Comparing a handful of ints once per frame is enough:
+     * any card played, any end turn, any damage taken moves turn / HP / block / hand / belt. Releasing
+     * on a real digest would mean building the digest every frame, which is exactly the cost we are
+     * trying to avoid.
+     */
+    private static String parkedStamp;
+    /**
+     * B222 (user m01003): the potion policy the parked tree was searched under. The policy is not part
+     * of the board digest -- it is not a position -- so without this a FORCE/DISABLED change would
+     * silently resume a tree that never heard of it (and then store that answer under the NEW policy's
+     * cache key, because the resume path rebuilds {@code quickCacheKey} from the live settings).
+     */
+    private static String parkedPolicy;
+    private static long parkedAt;
+    /** m00448 (user m00796): stable digest of the board the last 计算 was pressed on. */
+    private static String lastSolveDigest;
     // B42: an autopilot replan is the SAME search as F8, not a 4 s guess. It runs in slices with the
     // full budget (A0) and is adopted when it finishes; the flags let finishQuick() word it right and
     // let the autopilot know a search is in flight (so it does not read "no plan" as "nothing found").
@@ -422,6 +465,12 @@ public final class Gameplay {
             return;
         }
         if (!done) {
+            // m00448: a stopped deep search is PAUSED (the tree is kept by the session) -- adopt its
+            // snapshot now instead of spinning "深度搜索 12s / ..." forever.
+            if (deep != null && deep.paused()) {
+                finishDeep();
+                return;
+            }
             long elapsed = now() - deepStartedAt;
             status = "深度搜索 " + (elapsed / 1000) + "s / " + deep.nodes() + " 节点 / 最优 "
                     + deep.bestActions() + " 步（点「计算」停止）";
@@ -457,6 +506,14 @@ public final class Gameplay {
             Log.warn("deep search: LIVE STATE CHANGED DURING SEARCH | "
                     + firstDiff(Digest.stable(before), Digest.stable(after)));
             Hud.set(lines());
+            return;
+        }
+        // m00448: a deep answer that ignores a FORCE directive is not an answer (same rule as quick).
+        if (r.forcedUnsatisfied) {
+            plan = null;
+            status = "按当前强制药水设置无解：搜到的线没有喝 " + PotionPolicy.mustUse();
+            Hud.set(lines());
+            Log.warn("forced potions (m00448): deep search has no line satisfying " + PotionPolicy.mustUse());
             return;
         }
         int repairs = 0;
@@ -513,6 +570,170 @@ public final class Gameplay {
      */
     public static void startQuickSolve() {
         startQuickSolve(false);
+    }
+
+    /**
+     * m00448 (user m00448 #1): is the parked tree usable for this board?
+     *
+     * <p>Three things must hold: the board is the one the tree was started from, it is the same player
+     * object (a save-scum replaces {@code AbstractDungeon.player}, and a tree captured from the old one
+     * must never be replayed into the new one), and the fight is still going.
+     */
+    private static boolean canResumeParked(String digest) {
+        if (parked == null || parkedDigest == null || parked.finished()) {
+            return false;
+        }
+        if (!Gameplay.inFight()) {
+            return false;
+        }
+        if (parkedPlayer != AbstractDungeon.player) {
+            return false;
+        }
+        // B222 (user m01003): a policy change makes the tree stale even though the board did not move.
+        if (parkedPolicy == null
+                || !parkedPolicy.equals(sts1solver.search.PotionPolicy.cacheTag())) {
+            return false;
+        }
+        return parkedDigest.equals(Digest.stable(digest));
+    }
+
+    /** m00448: the cheap "has the board moved" fingerprint of the parked tree's position. */
+    private static String boardStamp() {
+        try {
+            if (AbstractDungeon.player == null) {
+                return "?";
+            }
+            return GameActionManager.turn
+                    + "/" + AbstractDungeon.player.currentHealth
+                    + "/" + AbstractDungeon.player.currentBlock
+                    + "/" + AbstractDungeon.player.hand.size()
+                    + "/" + AbstractDungeon.player.potions.size();
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    /**
+     * m00448 (user m00796): release a parked tree the moment it can no longer be resumed.
+     *
+     * <p>Two triggers, both cheap: the board moved (any turn / HP / block / hand / belt change makes
+     * the parked digest stale anyway) or the idle timeout expired. Without this a paused job's whole
+     * frontier stayed resident until the next 计算 press -- a real memory hold in a long fight, and
+     * the sort of thing that shows up later as a GC hitch.
+     */
+    private static void maintainParked() {
+        if (parked == null) {
+            return;
+        }
+        if (!Gameplay.inFight()) {
+            Gameplay.releaseParked("the fight ended");
+            return;
+        }
+        if (parkedStamp != null && !parkedStamp.equals(Gameplay.boardStamp())) {
+            Gameplay.releaseParked("the board moved");
+            return;
+        }
+        long ttl = sts1solver.search.Limits.parkTtlMs();
+        if (ttl > 0L && System.currentTimeMillis() - parkedAt > ttl) {
+            Gameplay.releaseParked("idle timeout " + (ttl / 1000) + "s");
+        }
+    }
+
+    /** m00448: drop a parked tree and say why (it is the only thing keeping that world alive). */
+    private static void releaseParked(String why) {
+        if (parked == null) {
+            return;
+        }
+        Log.info("parked search released (m00448): " + why);
+        parked = null;
+        parkedDigest = null;
+        parkedPlayer = null;
+        parkedStamp = null;
+        parkedPolicy = null;
+        parkedAt = 0L;
+    }
+
+    // ---- m00448 (user m00448 #2): the per-slot potion menu -----------------------------------
+
+    /**
+     * Rows the potion popup shows: the whole-belt row plus one row per belt slot.
+     *
+     * <p>Kept here, not in the panel, because the panel must not read the live potion list while it
+     * is drawing -- and because the same numbers decide the hit test and the click.
+     */
+    public static int potionMenuRows() {
+        try {
+            return 1 + (AbstractDungeon.player == null ? 0 : AbstractDungeon.player.potions.size());
+        } catch (Throwable t) {
+            return 1;
+        }
+    }
+
+    /** Text of one popup row; row 0 is the whole belt, row N is slot N-1. */
+    public static String potionRowText(int row) {
+        try {
+            if (row <= 0) {
+                return "\u5168\u90e8\u836f\u6c34: "
+                        + (sts1solver.search.Limits.potionsOffered() ? "\u5141\u8bb8" : "\u7981\u7528");
+            }
+            int slot = row - 1;
+            if (AbstractDungeon.player == null || slot >= AbstractDungeon.player.potions.size()) {
+                return "\u69fd" + (slot + 1) + " \u7a7a";
+            }
+            com.megacrit.cardcrawl.potions.AbstractPotion p = AbstractDungeon.player.potions.get(slot);
+            if (p == null || p instanceof com.megacrit.cardcrawl.potions.PotionSlot) {
+                return "\u69fd" + (slot + 1) + " \u7a7a";
+            }
+            return "\u69fd" + (slot + 1) + " " + p.name + ": "
+                    + PotionPolicy.label(PotionPolicy.modeFor(slot, p.ID));
+        } catch (Throwable t) {
+            return "\u836f\u6c34";
+        }
+    }
+
+    /**
+     * B222 (user m01003): a potion policy change invalidates work done under the old one.
+     *
+     * <p>The parked tree is dropped (its search never saw the new directive) and a running quick
+     * search is restarted the same way a second 计算 press does it, so the answer on screen is never
+     * one that obeys the policy the player just changed away from. Deep search is left alone: it is a
+     * separate job and it stores under the key it started with.
+     */
+    private static void afterPotionPolicyChange() {
+        Gameplay.releaseParked("the potion policy changed");
+        if (quick != null) {
+            quickRestartRequested = true;
+            Gameplay.stopQuickSolve();
+        }
+    }
+
+    /** One press on a popup row: row 0 flips the whole belt, row N cycles slot N-1. */
+    public static void potionRowClick(int row) {
+        try {
+            if (row <= 0) {
+                sts1solver.search.Limits.setPotionsBanned(sts1solver.search.Limits.potionsOffered());
+                // B222 (user m01003): the parked tree was searched under the old policy.
+                Gameplay.afterPotionPolicyChange();
+                Log.info("potion policy (m00448): whole belt -> "
+                        + (sts1solver.search.Limits.potionsOffered() ? "allowed" : "banned"));
+                return;
+            }
+            int slot = row - 1;
+            if (AbstractDungeon.player == null || slot >= AbstractDungeon.player.potions.size()) {
+                return;
+            }
+            com.megacrit.cardcrawl.potions.AbstractPotion p = AbstractDungeon.player.potions.get(slot);
+            if (p == null || p instanceof com.megacrit.cardcrawl.potions.PotionSlot) {
+                return;
+            }
+            PotionPolicy.cycle(slot, p.ID);
+            // B222 (user m01003): a paused tree must not be resumed under a policy it never saw.
+            Gameplay.afterPotionPolicyChange();
+            // The label and the search both read this; make the next frame show the new state.
+            Hud.set(Gameplay.lines());
+        } catch (Throwable t) {
+            Log.warnEvery("potion-row-" + row, 30000L, "cannot change the potion policy: " + t);
+        }
     }
 
     /**
@@ -577,6 +798,49 @@ public final class Gameplay {
             return;
         }
         solveQueued = false;
+        String digest = Digest.ofCurrent();
+        RenderState.Snap render = RenderState.capture();
+        ViewState view = ViewState.capture();
+        // m00448 (user m00448 #1): a stopped job on the SAME board is continued, not re-searched --
+        // and it is checked before the cache, so a stop snapshot can never come back as "缓存命中".
+        if (Gameplay.canResumeParked(digest)) {
+            sts1solver.search.QuickSession job = parked;
+            parked = null;
+            parkedDigest = null;
+            parkedPlayer = null;
+            parkedStamp = null;
+            parkedAt = 0L;
+            long extra = quickBudget();
+            // m00448: also clear the stale end-turn note from the previous round.
+            if (job.resume(extra)) {
+                quick = job;
+                quickCacheKey = PlanCache.key(digest, AbstractDungeon.ascensionLevel,
+                        EscapePolicy.mode().label + "|" + PotionPolicy.cacheTag(),
+                        origin == null ? "?" : origin.describe());
+                quickBefore = digest;
+                Gameplay.beginSearchAudit(render);
+                quickView = view;
+                // The job's own clock excludes the idle span (resume() hands it back), so the panel's
+                // "已用 Ns" keeps counting the search, not the wall clock.
+                quickStartedAt = now() - job.elapsedMs();
+                sts1solver.search.Solver.resetSlowSteps();
+                Gameplay.clearPreview();
+                Hud.markStep(-1, -1, false);
+                status = "继续计算中…（第 " + job.resumeCount() + " 轮，本轮 +"
+                        + (extra / 1000) + "s）";
+                Hud.set(lines());
+                Log.info("quick search: RESUMED (m00448) round=" + job.resumeCount()
+                        + " +" + extra + "ms elapsed=" + job.elapsedMs() + "ms");
+                return;
+            }
+            Log.warn("quick search: the parked job refused to resume; starting a new search");
+        } else if (parked != null) {
+            Gameplay.releaseParked("the board changed or the player object was replaced");
+        }
+        // B221 (user m00869): calibration runs only for a NEW search, never before a resume. Its
+        // probes register a field and unregister it again, i.e. they move the registration counter
+        // twice per candidate while the mirrored set does not change -- the parked tree captured
+        // before it then died on its first install, which is exactly "停止后再点计算=重新开始".
         // B109 stage 2: decide the fields the sandbox was seen writing BEFORE the search captures its
         // root (a world captured earlier cannot be installed after a registration). No candidate ->
         // this returns immediately; a candidate costs two probe turns.
@@ -585,11 +849,19 @@ public final class Gameplay {
         } catch (Throwable t) {
             Log.warn("static calibration skipped: " + t);
         }
-        String digest = Digest.ofCurrent();
-        RenderState.Snap render = RenderState.capture();
-        ViewState view = ViewState.capture();
-        String cacheKey = PlanCache.key(digest, AbstractDungeon.ascensionLevel, EscapePolicy.mode().label, origin == null ? "?" : origin.describe());
+        // m00448 (user m00796): once 计算 is pressed on a DIFFERENT board, answers cached for the old
+        // one can never be asked for again (a save-scum restores the same digest, so it is kept).
+        String stableNow = Digest.stable(digest);
+        if (lastSolveDigest != null && !lastSolveDigest.equals(stableNow)) {
+            PlanCache.retain(digest);
+        }
+        lastSolveDigest = stableNow;
+        String cacheKey = PlanCache.key(digest, AbstractDungeon.ascensionLevel, EscapePolicy.mode().label + "|" + PotionPolicy.cacheTag(), origin == null ? "?" : origin.describe());
         Solver.Result cached = PlanCache.get(cacheKey);
+        if (cached != null && cached.forcedUnsatisfied) {
+            // m00448: an entry stored before a FORCE directive existed cannot satisfy it now.
+            cached = null;
+        }
         if (cached != null && !Gameplay.cacheFits(cached)) {
             Log.warn("plan cache: hit rejected, does not fit the live hand | digest=" + digest);
             cached = null;
@@ -726,6 +998,7 @@ public final class Gameplay {
         if (!Gameplay.inFight()) {
             World.forceRestore();
             quick = null;
+            Gameplay.releaseParked("the fight ended");
             Gameplay.clearPreview();
             status = "战斗已结束，计算取消";
             Hud.set(lines());
@@ -746,6 +1019,12 @@ public final class Gameplay {
             return;
         }
         Gameplay.lastAdvanceUs = (System.nanoTime() - phaseStart) / 1000L;
+        // m00448 (user m00448 #1): a paused job is NOT a finished one. Park it (its tree stays alive for
+        // the next 计算) and hand out the snapshot now.
+        if (!done && quick != null && quick.paused()) {
+            finishQuick();
+            return;
+        }
         phaseStart = System.nanoTime();
         // B59: a sandbox write to a static colour used to stay on screen until the search ended
         // (15s in the elite fight). Repairing between slices costs ~136 reflective reads.
@@ -1158,6 +1437,10 @@ public final class Gameplay {
     private static void finishQuick() {
         sts1solver.search.QuickSession job = quick;
         Solver.Result r = job == null ? null : job.result();
+        // m00448 (user m00448 #1): a paused job still hands out its best COMPLETE line (the old stop
+        // behaviour), but the tree stays alive so the next 计算 continues it.
+        boolean wasPaused = job != null && job.paused();
+        long grantedMs = job == null ? 0L : job.extraGrantedMs();
         long elapsed = now() - quickStartedAt;
         String before = quickBefore;
         RenderState.Snap renderBefore = quickRenderBefore;
@@ -1177,6 +1460,33 @@ public final class Gameplay {
         // to survive the bookkeeping below -- which clears it when the line is unusable.
         boolean armForRestart = autoplayArmed;
         World.forceRestore();
+        if (wasPaused) {
+            // One press = one answer (B42): a press that arrived while this one was winding down wins,
+            // and the parked tree is dropped rather than resumed.
+            if (quickRestartRequested) {
+                quickRestartRequested = false;
+                Gameplay.releaseParked("a restart was requested");
+                startQuickSolve(armForRestart);
+                return;
+            }
+            parked = job;
+            parkedDigest = before == null ? null : Digest.stable(before);
+            parkedPlayer = AbstractDungeon.player;
+            parkedStamp = Gameplay.boardStamp();
+            parkedPolicy = sts1solver.search.PotionPolicy.cacheTag();
+            parkedAt = System.currentTimeMillis();
+            Log.info("quick search: PAUSED (m00448), tree kept | round=" + job.resumeCount()
+                    + " elapsed=" + elapsed + "ms best=" + (r == null ? "none" : r.plan.size() + " steps"));
+            if (r == null) {
+                autoplayArmed = false;
+                status = "已停止（未算完，已保留现场）· 点「计算」继续";
+                Hud.set(lines());
+                return;
+            }
+        } else {
+            // A converged search replaces whatever was parked: it is the same fight and a fresher tree.
+            Gameplay.releaseParked("a new answer was produced");
+        }
         if (r == null) {
             autoplayArmed = false;
             status = "计算没有结果";
@@ -1188,6 +1498,7 @@ public final class Gameplay {
         String stableAfter = Digest.stable(after);
         if (before != null && !stableBefore.equals(stableAfter)) {
             autoplayArmed = false;
+            Gameplay.releaseParked("the board changed while the search ran");
             status = "计算期间局面已变化，结果已丢弃；请重新点「计算」";
             Log.warn("quick search: LIVE STATE CHANGED DURING SEARCH | "
                     + firstDiff(stableBefore, stableAfter));
@@ -1230,9 +1541,12 @@ public final class Gameplay {
         String replanReason = quickReason;
         quickIsReplan = false;
         quickReason = null;
-        if (key != null) {
+        // m00448: only a CONVERGED answer is cached (user m00448 #5). A pause snapshot is not final --
+        // caching it is exactly what made a second 计算 press return "缓存命中" instead of continuing.
+        if (key != null && !wasPaused) {
             PlanCache.put(key, r);
         }
+        riskNote = "";
         plan = r;
         planBuiltAt = now();
         step = 0;
@@ -1250,6 +1564,26 @@ public final class Gameplay {
             status = sts1solver.search.PlanText.headline(r) + "；停车候选阶段被缩短（原因见上），可点「计算」再给一轮预算";
         } else {
             status = sts1solver.search.PlanText.headline(r);
+        }
+        // m00448 (user m00448 #2): a line that ignores a FORCE directive is not an answer. Say it
+        // plainly and offer no plan -- the player asked for "no solution", not a silently downgraded
+        // line that looks like the policy was obeyed.
+        if (r.forcedUnsatisfied) {
+            autoplayArmed = false;
+            autopilot = false;
+            plan = null;
+            Gameplay.clearPreview();
+            status = "按当前强制药水设置无解：搜到的线没有喝 " + PotionPolicy.mustUse();
+            Hud.set(lines());
+            Log.warn("forced potions (m00448): no line satisfies " + PotionPolicy.mustUse()
+                    + "; reported as no solution");
+            return;
+        }
+        if (wasPaused) {
+            // The snapshot is a display answer, not a final one: keep saying so next to the headline.
+            status = sts1solver.search.PlanText.headline(r)
+                    + "　（未算完，已保留现场 · 点「计算」继续，再给一轮预算"
+                    + (grantedMs > 0L ? "，此前已 +" + (grantedMs / 1000) + "s" : "") + "）";
         }
         if (wasReplan) {
             exhaustedReplans = 0;
@@ -1416,6 +1750,8 @@ public final class Gameplay {
             // B52: a rebuilt dungeon invalidates every static we keep; checked here so it can never
             // see an installed sandbox copy.
             Gameplay.detectWorldSwitch();
+            // m00448 (user m00796): a paused search must not outlive its board -- see maintainParked.
+            Gameplay.maintainParked();
             Gameplay.pollPending();
             // m16202-5: a screen whose step already finished (a potion's pick opens one action
             // later) still has to be answered -- but only from the plan, never by guessing.
@@ -1501,6 +1837,8 @@ public final class Gameplay {
                     // cleared only by a frame that really IS in combat (raw == true), so leaving
                     // latches until the fight actually comes back.
                     hintShown = false;
+                    // m00448: a parked search tree belongs to THIS fight; the next 计算 is a new one.
+                    Gameplay.releaseParked("the fight ended");
                     if (plan != null) {
                         status = "本场已结束（" + outcome + "）· 路线 " + step + "/" + steps + " 步";
                         Hud.set(Gameplay.lines());
@@ -2066,8 +2404,11 @@ public final class Gameplay {
             if (sts1solver.ui.DeepBudget.unlimited(cap)) {
                 // Unlimited: no percentage bar, because there is nothing to be a percentage of.
                 // The worldline line below is the progress indicator (P2-12).
-                progress.add("STS1 Engine Solver  [计算中]");
-                progress.add("已用 " + (elapsed / 1000) + "s（不限，一直算到分叉跑完或再点「计算」）");
+                progress.add("STS1 Engine Solver  ["
+                        + (quick.resumeCount() > 0 ? "继续计算中" : "计算中") + "]");
+                progress.add("已用 " + (elapsed / 1000) + "s（不限，一直算到分叉跑完或再点「计算」）"
+                        + (quick.extraGrantedMs() > 0L
+                        ? "  本轮 +" + (quick.extraGrantedMs() / 1000) + "s" : ""));
             } else {
                 int pct = (int)Math.min(95L, elapsed * 100L / cap);
                 StringBuilder bar = new StringBuilder();
@@ -2075,7 +2416,9 @@ public final class Gameplay {
                 for (int i = 0; i < 20; i++) {
                     bar.append(i < filled ? '\u2588' : '\u2591');
                 }
-                progress.add("STS1 Engine Solver  [计算中 " + pct + "%]");
+                progress.add("STS1 Engine Solver  ["
+                        + (quick.resumeCount() > 0 ? "继续计算中 " : "计算中 ")
+                        + pct + "%]");
                 progress.add(bar + " " + pct + "%   已用 " + (elapsed / 1000) + "s / " + (cap / 1000) + "s");
             }
             progress.add(worldlineText(quick)
@@ -2096,7 +2439,9 @@ public final class Gameplay {
             // B149 (user m12829 #3): "再点一次算下一轮" was not true -- a second click does not start
             // another round, and the plan is already the best line this search found. Say only what
             // the click does.
-            progress.add("再点「计算」就采用当前最优线");
+            // m00448 (user m00448 #1): the click now PAUSES and keeps the tree instead of merely
+            // adopting the line -- say what it does, not what it used to do.
+            progress.add("再点「计算」暂停并保留现场（之后可接着算）");
             return progress;
         }
         ArrayList<String> rows = new ArrayList<String>();
@@ -2107,6 +2452,10 @@ public final class Gameplay {
         // raised the question of what they meant.
         rows.add("STS1 Engine Solver" + (plan == null && !status.isEmpty() ? "  [" + status + "]" : "")
                 + (Hud.failures() > 0 ? "   HUD ERRORS: " + Hud.failures() : ""));
+        if (!riskNote.isEmpty()) {
+            // m00448: visible, because the gate no longer acts on it.
+            rows.add(riskNote);
+        }
         if (!Solver.expandFailures().isEmpty()) {
             rows.add("引擎异常（搜索分支被丢弃）: " + Solver.expandFailures());
         }
@@ -2375,7 +2724,7 @@ public final class Gameplay {
         boolean resumeAutopilot = autopilot;
         pending = null;
         World.forceRestore();
-        String cacheKey = PlanCache.key(Digest.ofCurrent(), AbstractDungeon.ascensionLevel, EscapePolicy.mode().label, origin == null ? "?" : origin.describe());
+        String cacheKey = PlanCache.key(Digest.ofCurrent(), AbstractDungeon.ascensionLevel, EscapePolicy.mode().label + "|" + PotionPolicy.cacheTag(), origin == null ? "?" : origin.describe());
         Solver.Result cached = PlanCache.get(cacheKey);
         if (cached != null && !Gameplay.startsInLiveTurn(cached, liveTurn)) {
             Log.warn("replan rejected the cached plan: it starts in an earlier turn than " + liveTurn + "");
@@ -2505,7 +2854,7 @@ public final class Gameplay {
         String digestBeforeSearch = Digest.ofCurrent();
         RenderState.Snap renderSnap = RenderState.capture();
         ViewState viewSnap = ViewState.capture();
-        String cacheKey = PlanCache.key(digestBeforeSearch, AbstractDungeon.ascensionLevel, EscapePolicy.mode().label, origin == null ? "?" : origin.describe());
+        String cacheKey = PlanCache.key(digestBeforeSearch, AbstractDungeon.ascensionLevel, EscapePolicy.mode().label + "|" + PotionPolicy.cacheTag(), origin == null ? "?" : origin.describe());
         Solver.Result cached = PlanCache.get(cacheKey);
         if (cached != null && !Gameplay.cacheFits(cached)) {
             // A cached plan that cannot even start in the live hand is not an answer. This is the
@@ -2630,16 +2979,33 @@ public final class Gameplay {
         Log.info("solve wall clock: " + (now() - startedAt) + "ms");
     }
 
+    /**
+     * m00448 (user m00448 #4): the end-turn risk gate NO LONGER STOPS the autopilot.
+     *
+     * <p>User report: in a long fight (Ironclad vs the Heart, Corruption + Dead Branch) every autopilot
+     * run past turn 5 stopped at the end turn. The cause was this method: in autopilot mode a predicted
+     * HP after the end turn below {@code max(5, maxHP/10)} returned STOP, and STOP meant
+     * "do not execute this step, switch the autopilot off" -- read by the player as "it hangs on end
+     * turn". The unknown-risk branch (a replay that failed) stopped the autopilot the same way.
+     *
+     * <p>Both gates are gone, as asked ("风险闸口和血量闸口一样删除"): the prediction is still made and
+     * still written to the status line and the log, it just cannot stop the run any more. A lethal
+     * prediction keeps its confirm prompt in MANUAL play (an explicit second press, not a stop).
+     *
+     * @param manual true when the player is stepping by hand (autopilot off)
+     */
     public static EndTurnDecision decideEndTurnRisk(EndTurnRisk risk, int playerMaxHp, boolean manual) {
         if (risk == null || !risk.ok) {
-            return manual ? EndTurnDecision.ALLOW : EndTurnDecision.STOP;
+            // Unknown risk (the sandbox replay failed). Reported, never acted on.
+            return EndTurnDecision.WARN;
+        }
+        if (risk.wouldDie) {
+            // Manual play keeps the two-press confirm; the autopilot keeps going and says so.
+            return manual ? EndTurnDecision.CONFIRM : EndTurnDecision.WARN;
         }
         int margin = Math.max(5, playerMaxHp / 10);
-        if (risk.wouldDie) {
-            return manual ? EndTurnDecision.CONFIRM : EndTurnDecision.STOP;
-        }
         if (risk.hpAfter <= margin) {
-            return manual ? EndTurnDecision.WARN : EndTurnDecision.STOP;
+            return EndTurnDecision.WARN;
         }
         return EndTurnDecision.ALLOW;
     }
@@ -2894,10 +3260,10 @@ public final class Gameplay {
             int playerMaxHp = AbstractDungeon.player == null ? 80 : AbstractDungeon.player.maxHealth;
             EndTurnDecision endTurnDecision = Gameplay.decideEndTurnRisk(lastRisk, playerMaxHp, !autopilot);
             Log.info("end-turn risk: " + lastRisk.describe() + " -> " + (Object)((Object)endTurnDecision));
-            if (endTurnDecision == EndTurnDecision.STOP) {
-                Gameplay.stopAutopilot("\u5df2\u505c\u6b62\u81ea\u52a8\u6267\u884c\uff1a" + lastRisk.describe());
-                return false;
-            }
+            // m00448 (user m00448 #4): no STOP branch any more. The gates that used to stop the
+            // autopilot here (low HP after the end turn, unknown risk) are gone; the prediction is
+            // reported in riskNote and the step runs. See decideEndTurnRisk.
+            riskNote = "";
             if (endTurnDecision == EndTurnDecision.CONFIRM) {
                 if (!lethalConfirmed) {
                     lethalConfirmed = true;
@@ -2907,6 +3273,8 @@ public final class Gameplay {
                 }
                 lethalConfirmed = false;
             } else if (endTurnDecision == EndTurnDecision.WARN) {
+                // m00448: the warning is a NOTE, not a stop -- the step runs (see decideEndTurnRisk).
+                riskNote = "\u26a0 \u7ed3\u675f\u56de\u5408\u98ce\u9669\uff1a" + lastRisk.describe();
                 status = lastRisk.describe() + "\uff08\u6fd2\u6b7b\uff09";
             } else {
                 lethalConfirmed = false;
@@ -4168,6 +4536,22 @@ public final class Gameplay {
         // half-way board with the planned end-of-step board and "found" a difference that was not
         // there. Wait for the measured turn; an overshoot is handled above.
         if (endsTurn && GameActionManager.turn < expectedEnd && !Gameplay.fightFinished()) {
+            // m00448 (user m00448 #3): the autopilot-hangs-on-the-end-turn report. The end turn button
+            // only QUEUES the press (AbstractPlayer.endTurnQueued) and the engine clears it inside its
+            // own input update; a screen, a single-target mode or a relic view can hold that update back.
+            // This line names the state that holds it, once every 4s, and changes nothing: it is a
+            // diagnosis, not a recovery, so a real hang can be told apart from a slow frame.
+            if (AbstractDungeon.player != null && AbstractDungeon.player.endTurnQueued) {
+                Log.warnEvery("endturn-latch", 4000L, "end turn press still latched at step "
+                        + (Gameplay.step + 1) + "/" + (Gameplay.plan == null ? 0 : Gameplay.plan.plan.size())
+                        + ": queued=" + AbstractDungeon.player.endTurnQueued
+                        + " ending=" + AbstractDungeon.player.isEndingTurn
+                        + " singleTarget=" + AbstractDungeon.player.inSingleTargetMode
+                        + " relicView=" + AbstractDungeon.player.viewingRelics
+                        + " screen=" + AbstractDungeon.screen
+                        + " turn=" + GameActionManager.turn + "/" + expectedEnd
+                        + " settled=" + Gameplay.engineSettled());
+            }
             return;
         }
         Solver.Step step = pending;

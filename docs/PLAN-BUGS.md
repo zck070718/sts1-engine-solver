@@ -5671,3 +5671,108 @@ src/main/java/sts1solver/drive/Driver.java：
 **代价（实测口径）**：P1/P3 是常数级判断；P2 只在补线时跑（≤8 步 × ≤`Limits.screens()` 屏）；P4a 的 drain 只在 `finishLine` 里、每个搜索外层调用一次，不进节点循环，节点吞吐不变；P4b 让 A20 双 BOSS 的搜索提前剪枝（本局 56,626 节点里首只死后那部分不再算），节点数与耗时下降；无新增常驻内存（BossSplit 只有两个字段 + 一个字符串）。**风险**：P1 跳过路径点不动屏 ⇒ 该线判失败（有意，不静默）；P2 答不了屏 ⇒ 线变短且标「没打到结束」；P4b 误判 ⇒ 普通战斗提前收尾，但条件锁死三层 BOSS 房 + A20 + 整组已死/换组/bossCount 增量，回滚 `bossSplit=off`；读档时 `reset()` 保证不会带着旧快照进新世界。**对 mod 的实际影响**：面板尾部步骤出现 `（选：…）`/`（跳过）`；自动出牌在双 BOSS 首只死后主动停手（提示语进 status）；Codex 能真跳过；不读 `bossList`、不写实机静态量，与其它 mod 无交互变化。
 
 
+
+---
+
+## B220 实机三件：停止后不能重算 / 药水只能开关 / 长线战斗卡在结束回合（user m00005 / m00445 / m00448 / m00518，2026-11-29）
+
+三条一起报告，根因彼此独立，分三节记。用户裁决：续算给一整份预算；药水做面板逐瓶（参考 STS2）；**没算完的世界线不当解法给出，已打完的照旧给**（m00518 澄清）；风险闸口与血量闸口一起删；算完的结果永久缓存；SL 后续算不可能（接受）。任务表见 `PLAN-P8.md`。
+
+### B220-1 停止后再点「计算」不重算，要先出牌改局面（user m00005 第 1 条）
+
+- **现象**：点「计算」停止后再点「计算」，面板说「缓存命中（未重新搜索）」，必须出张牌改变局面才能重新搜索。
+- **根因**：停止路径把搜索**收尾并销毁**了。`Solver.Session.microStep` 见 `stopRequested` 置 `reason="stopped"`、`done=true`（Solver.java:4986-4990 区段），`advance` 随后 `finish()` → `finished=true`，`Gameplay.finishQuick` 又**无条件** `PlanCache.put(key, r)`（Gameplay.java:1233 区段）并 `quick=null`（:1167）。于是树、frontier、当前最优节点全丢；再点「计算」先查 `PlanCache.get(cacheKey)`，命中即 `plan=cached`、状态「缓存命中（未重新搜索）」（:597-612）。只有出牌改变 `Digest` 才会换 key。
+- **修法**：把“停止/预算用尽”从**收尾**改成**暂停**。
+  - `Solver.Session.finish(boolean complete)`：`complete=false` 时照旧生成快照 Result（含 `deepestPath` 替换与 `finishLine` 把线补到战斗结束），但**不置 `finished`**，改置 `paused=true`、`pausedAt=now`、`result.pausedSnapshot=true`。新增 `converged()`（前沿跑干 / 已证胜 / 层数上限）决定 complete。
+  - 新增 `Session.paused()` / `Session.resume(long extraMs)`：清 done/stopRequested、`startedAt += 空闲时长`、`budgetMs += extra`、`rungDeadlines[i] += extra (i>=rung)`、`parkedCapMs=-1`。
+  - `PotionTieredSession`：`budgetMs` 改非 final；新增 `pause(why)` / `paused()` / `resume(extra)`；`advance` 里 stopRequested、`left<=250`、`startCell` 的 `left<=300`、`cellDone/tierDone` 的 stopRequested 全部改走 `pause` 而不是 `finishAll`，**current 与已完成的 cell 结果保留**；节点数只在 cell 真正退役时累加（暂停期 `nodes() = nodesDone + current.nodes()`，不重复计）。
+  - `PortfolioSession`：`budgetMs` 改非 final，新增 `paused()` / `resume()`。
+  - `QuickSession`：`budgetMs` 改非 final，新增 `paused/pausedAt/extraMs/resumeCount`、`paused()` / `resume(extra)` / `extraGrantedMs()` / `resumeCount()`；`advance` 在子会话暂停时 `best=子.result(); stampTotals(); paused=true` 并返回 false。
+  - `Gameplay`：新增 `parked/parkedDigest/parkedPlayer`；`tickQuick` 在 `!done && quick.paused()` 时直接 `finishQuick()`；`finishQuick` 检测 `job.paused()` ⇒ 停现场、仍按原逻辑**采纳快照**、状态行标注「未算完，已保留现场」；`startQuickSolve` 在算 `cacheKey` 的同一处插入续算分支（stable digest 相同 + 同一 player + 仍在战斗 + 未 finished ⇒ `resume(quickBudget())`，`quickStartedAt = now - job.elapsedMs()`），否则 `releaseParked` 后照常新搜索/查缓存。
+  - 缓存：`PlanCache.put` 只在非暂停时执行（用户 m00448 #5：算完的结果永久缓存；暂停快照不算算完）。
+- **为什么这样能满足 m00518**：快照用的仍是原来的收尾逻辑（`finishLine` 补到战斗结束 + replay 校验），所以给出的是**打完的世界线**；而未打完的半截线本来就不会成为 `plan`（`finishLine` 失败时 `lineFinished=false`，与改动前一致）。"给快照"与"保留现场"不再互斥。
+- **代价**：暂停期常驻一份搜索树（frontier + Node 的克隆世界），量级≈该次搜索峰值；同一时刻只留一份，`parked` 在局面变化/换玩家/离战/新答案时释放。resume 只多一次 ≤4 项数组加法。
+- **风险**：①`startedAt` 未还回或 extra 叠加 ⇒ 续算立即超时（`resume` 幂等，非 paused 返回 false）；②暂停快照与算完共用 Result，靠 `pausedSnapshot` 区分，若后续新增消费方忘了读它会误判「算完」；③SL 后 `parkedPlayer` 不等 ⇒ 丢弃现场重算（已由用户接受）。
+- **对 mod 的影响**：面板状态行新增「未算完/继续计算中（第 N 轮，本轮 +Ns）」；自动出牌可照旧执行快照；搜索口径不变；Shift+F8 深搜停止也改走 snapshot 收尾（`tickDeep` 检测 `deep.paused()` → `finishDeep`，否则会空转）。
+
+### B220-2 药水只能整带开关，不能像 STS2 那样逐瓶设「强制/智能」（user m00005 第 2 条）
+
+- **现象/现状**：面板只有「药水: 允许/禁用」，`search.potions=allow|ban` 一个布尔，作用整条腰带。
+- **参照**：STS2 `SolverPotionDirective{Smart,Force,Disabled}` + `PotionStrategySnapshot`（`C:\Users\YOKI\Desktop\CombatSolver-main\src\Solver\PotionStrategySnapshot.cs:3-21`）、`SolverPotionPolicy{Disabled,Smart,RequireAtLeastOne}`（`SolverSettings.cs:37-42`）与 UI `SolverPotionStrategyPanel.cs:41-69`。
+- **修法**：
+  - 新增 `search/PotionPolicy.java`：`Mode{SMART,FORCE,DISABLED}`、`modeFor(slot,id)`（settings `potions.directive.<slot>=<id>:<MODE>`，**id 不符视为过期并忽略**）、`allowsUse`、`mustUse()`、`satisfied(Set,List<Action>)`、`cycle(slot,id)`、`summaryLabel()`、`cacheTag()`。
+  - `Limits`：`potionDirective/setPotionDirective/setPotionsBanned`；`potionsLabel()` 走 `PotionPolicy.summaryLabel()`（智能 / 强制 N 瓶 / 逐瓶 / 禁用）。
+  - `Legal.actions()`：逐槽 `PotionPolicy.allowsUse(s, p.ID)`，DISABLED 不枚举；整带 ban 优先。
+  - `Solver.Session`：构造时 `mustUse = PotionPolicy.mustUse()`（读一次，不进节点循环）；两处 best 更新与 `provenOptimal` 都要求 `satisfied(...)`；`finish` 再校验写入 `Result.forcedUnsatisfied`。
+  - `PlanCache.key` 三处（startQuickSolve / 深搜两处）拼 `PotionPolicy.cacheTag()`；`cached.forcedUnsatisfied` 直接作废。
+  - `Gameplay`：`forcedUnsatisfied` ⇒ `plan=null`、不写缓存、状态行「按当前强制药水设置无解：搜到的线没有喝 [ids]」（quick 与 deep 两条路径）。
+  - 面板：`PanelLayout.potionMenuRect/potionMenuHit/potionRowHeight`；`Panel` 的 `potionMenuOpen/potionMenuHover`，药水按钮开合弹层（第 0 行整带允许/禁用，其后逐槽「槽N 名称: 状态」），弹层命中先于网格、点空白关闭、绘制放在 `drawPlanText` 之后；**IDS 仍是 10 键，不新增第 11 格**。
+- **语义边界**：强制 = 这条世界线至少喝一次该 id；腰带上的同 id 第二瓶视为已满足；强制线被 beam 剪掉时如实报无解（不降级）。
+- **代价**：每节点一次 `satisfied()`（强制集为空立即 true，无分配）；每次搜索读一次腰带；弹层每帧 ≤5 行文字。
+- **风险**：①报「无解」的观感比「悄悄给一条没喝的线」更刺眼，但这是用户明确要的口径；②指令绑 id，换药水后旧指令失效（`Log.info` 记录 cycle，`modeFor` 静默回 SMART）；③缓存键变长（每槽一段），只影响内存键不影响 digest。
+- **对 mod 的影响**：面板多一层弹层（仍 10 键）；现有 mod 药水只要 `p.ID` 正确就能被强制/禁用；搜索口径变严，`forcedUnsatisfied` 时不给计划。
+
+### B220-3 长线战斗自动出牌卡在「结束回合」（user m00005 第 3 条）
+
+- **现象**：战士打心脏，腐化+死枝，5 回合后每次自动战斗都停/卡在结束回合。
+- **根因（已代码确认）**：`Gameplay.decideEndTurnRisk`（原 Gameplay.java:2633-2645）：自动模式下 `risk.hpAfter <= max(5, playerMaxHp/10)` 返回 `STOP`；`risk==null || !risk.ok`（沙盒重放结束回合失败）也返回 `STOP`。`executeStepInternal` 对 STOP 的处理是 `stopAutopilot("已停止自动执行："+describe())` 并 **return false**——这一步不执行，观感就是「卡在结束回合」。长线战斗血量低、局面复杂（能力/树枝刷牌）恰好同时命中两条。
+- **修法**：`decideEndTurnRisk` 改为自动模式**永不 STOP**：未知风险 → WARN；致死 → 手动 CONFIRM / 自动 WARN；低血 → WARN；其余 ALLOW。删掉 `executeStepInternal` 的 STOP 分支，WARN 写入 `riskNote`，面板状态区显示「⚠ 结束回合风险：…」，日志仍打 `end-turn risk: … -> WARN`。手动模式的致死二次确认保留（是确认，不是停止）。
+- **附带（诊断，不改行为）**：`pollPending` 在「结束回合已按下但回合还没涨」的等待处，每 4s 打一行 `endturn-latch`（`queued/ending/singleTarget/relicView/screen/turn/settled`）。这一行能在下次卡住时直接区分「闩锁没被引擎消费（屏/单体/遗物视图挡住 updateInput）」与「只是这一拍慢」。
+- **代价**：零（一次判定 + 一次布尔读 + 限流日志）。
+- **风险**：自动模式可能在低血/未知风险下继续推进甚至送死——这是用户明确要求（「风险闸口和血量闸口一样删除」）；所有判断仍写进日志与面板，可回溯。
+- **对 mod 的影响**：只改自动出牌的停止时机；搜索结果与面板布局不变，多一行风险提示。
+
+### B220 实现记录（2026-11-29）
+
+| 文件 | 改动 |
+| --- | --- |
+| `search/Solver.java` | `Session.budgetMs` 非 final；新增 `paused/pausedAt/snapshotTaken`、`converged()`、`paused()`、`resume(long)`；`finish()` → `finish(boolean)`；`advance` 暂停语义；`Result.pausedSnapshot`、`Result.forcedUnsatisfied`；`Session.mustUse` + 两处 best 更新与 `provenOptimal` 的强制校验；`PortfolioSession.budgetMs` 非 final + `paused()/resume()` |
+| `search/PotionTieredSession.java` | `budgetMs` 非 final；`paused/pausedAt` + `pause(why)/paused()/resume(extra)`；`advance` 的 stop/time 分支与 cell 暂停联动；stopRequested 分支改 pause |
+| `search/QuickSession.java` | `budgetMs` 非 final；`paused/pausedAt/extraMs/resumeCount` + `paused()/resume()/extraGrantedMs()/resumeCount()`；`advance` 暂停快照 |
+| `search/PotionPolicy.java`（新建） | 三态、`modeFor/allowsUse/cycle/mustUse/satisfied/summaryLabel/cacheTag` |
+| `search/Limits.java` | `potionDirective/setPotionDirective/setPotionsBanned`；`potionsLabel()` 三态 |
+| `search/Legal.java` | 药水循环逐槽 `allowsUse` |
+| `Gameplay.java` | `parked/parkedDigest/parkedPlayer` + `canResumeParked/releaseParked`；`tickQuick` 暂停检测；`finishQuick` 停现场/采纳快照/不写缓存/强制无解；`startQuickSolve` 续算分支；`tickDeep` 暂停收尾；`decideEndTurnRisk` 去 STOP；`riskNote`；`endturn-latch` 诊断；`potionMenuRows/potionRowText/potionRowClick`；缓存键带 `PotionPolicy.cacheTag()` |
+| `ui/PanelLayout.java` | `potionRowHeight/potionMenuRect/potionMenuHit` |
+| `ui/Panel.java` | `potionMenuOpen/potionMenuHover`、开合与命中、`drawPotionMenu`、`activate("potion")` 改为开合 |
+| 缓存（m00796） | `search/PlanCache.java` 新增 `retain(stateDigest)`（只留当前局面 key，日志 `plan cache (m00448): dropped N entries…`）；`Gameplay.lastSolveDigest` + `startQuickSolve` 在拼键前按 digest 变化触发 retain（SL 同 digest 不释放）；`Limits.parkTtlMs()`（`search.parkTtlSeconds`，默认 600）+ `maintainParked()` 的 stamp 变化/超时释放 |
+| 构建 | `tools\build.ps1`：150 源文件、574 entries、**1,355,450 B**、BUILD OK（2026-11-29，含缓存释放、B221、B222）；`tools\install.ps1 -SkipBuild` → `INSTALL OK`（sha256 `2A50178400373A67028B68471E1E78B73D14D34093A8E434AD5495C5B1EB9879`） |
+
+**未跑门禁**（user m00732/m00005 自测口径）。安装：B220 首次安装被运行中的游戏拒写，关游戏后 `INSTALL OK`；B221、B222 均已重新安装（当前 jar 1,355,450 B）。
+
+### B220-4 缓存不会释放（user m00796）
+
+- **现象/疑问**：缓存一直留着会不会把游戏拖慢；希望点「计算」时局面已变就删掉旧缓存（SL 不算）。
+- **审计结论**：①`PlanCache` 本来就是 64 条 FIFO，不会无界；②真正的无界风险是 P8-1 的**停放现场**（暂停后常驻整棵搜索树，原先没有 TTL）；③面板的 `wrapCache`/`widthCache` 都已有阈值清空，无泄漏。
+- **改后怎样**：见上表「缓存（m00796）」行。旧局面的答案删掉后必然重搜，不会出现「用旧局面的最优线」；SL 因 digest 相同而保留，命中照旧。
+- **代价/风险**：`retain` 只在局面变化时跑一次，≤64 条 key 子串匹配；匹配串与 `PlanCache.key()` 的格式耦合（改 key 格式须同步），误删只损失重算速度、不影响正确性。
+
+### B221 停止后再点「计算」是重新开始，不是续算（user m00869，2026-11-29）
+
+- **现象**：局面没变，停止后再点「计算」→ 从零重搜，不是「继续计算中」。
+- **证据**（`C:\\Users\\YOKI\\sts1-engine-solver\\solver.log`，17:59）：
+  - `17:59:22.126 quick search: PAUSED (m00448), tree kept | round=0 elapsed=4339ms`
+  - `17:59:22.959 quick search: RESUMED (m00448) round=1`
+  - `17:59:22.959 ERROR quick search failed` + `IllegalStateException: this world was captured before a run-time static registration (58 -> 66); capture a new world from the live game`（`World.install` ← `Solver.candidates` ← `microStep` ← … ← `Gameplay.tickQuick`）。
+  - 同期日志反复出现 `statics: registered …IceCreamInfo#INSTANCE as CLONE at run time (13 dynamic, generation 35/37/39/41…)`：dynamic 数始终 13，只有计数器在动。
+- **根因（两条叠加）**：①校准 `StaticCalibrate.beforeSearch()` 排在续算判据之前，每次点击都跑 register→unregister，generation 每候选 +2；②`World.install` 只比 generation，于是停放树第一帧就拒装，`releaseParked` 后只能新搜。
+- **改法**：见 `PLAN-P8.md` P8-5（校准后移 + `Statics.layoutIdOf` 布局指纹 + `World.install` 只拒真布局变化）。这是修 bug 而非吞异常：布局一致时 cells 与 specs 一一对应，安装语义不变；布局变了仍抛异常。
+- **代价/风险/影响**：见 P8-5 同名小节；核心风险是「暂停期间真新增字段」时仍会失败并释放现场，退化为重新搜索。
+- **验收**：同局面停→点，日志 `PAUSED`→`RESUMED` 且无 `quick search failed`，面板「继续计算中…（第 N 轮，本轮 +Ns）」。
+
+### B222 药水策略没有真正参与搜索（user m01003，2026-11-29）
+
+- **问题（两条）**：①检查药水设置有没有被正确调用；②为什么改完药水设置再点「计算」没有重新开始——药水策略到底有没有改变局面。
+- **调用链审计（Q1 结论：设置确实被调用，但结果会被 tier 合并吞掉）**：
+  - `search/PotionPolicy.java`：`modeFor(slot,id)` 读 `Limits.potionDirective(slot)`（`potions.directive.<slot>=<id>:<MODE>`，id 不符视为过期→SMART）；`allowsUse`；`cycle` SMART→FORCE→DISABLED→SMART 并写 settings + `Log.info`；`mustUse()`；`satisfied(Set,List<Action>)` 按 `a.cardId` 扣减；`cacheTag()`。
+  - `search/Legal.java:90-109`：`Limits.potionsOffered()` 之外逐槽 `if (!PotionPolicy.allowsUse(s, p.ID)) continue;` ⇒ DISABLED/整带禁用确实不进候选。
+  - `search/Solver.java:4775` 构造时抓 `mustUse = PotionPolicy.mustUse()`；`:5281` 两处 best 更新与 `provenOptimal` 都要求 `forcedOk`；`:5679` `Result.forcedUnsatisfied`。
+  - `Gameplay.java` 四处缓存键（:785/:826/:2693/:2823）带 `PotionPolicy.cacheTag()`；:828 命中但 `forcedUnsatisfied` 即作废；:1537-1544 结果违规 → `plan=null` + 「按当前强制药水设置无解」。
+  - **缺陷**：`PotionTieredSession.merge()` 只按 net 择优、`tierDone/cellDone` 的提前收工只看 `win && (provenOptimal || netOf<=0)`。tier 0（不喝药）net 最好但必然违反 FORCE ⇒ 占住 `best`，合规的 tier 1 被丢弃，最终误报「无解」。
+- **Q2 根因（改策略不重算）**：`Digest` 只含局面；`canResumeParked`（:575-586）不看策略 ⇒ 改完策略再点「计算」直接 `RESUMED` 旧树（旧 `mustUse`），并且续算分支用**当前**策略重建 `quickCacheKey`，`finishQuick` 把旧策略答案存进新键（缓存污染）。
+- **改法**：
+  - `Gameplay.parkedPolicy`（停放时记 `cacheTag()`）+ `canResumeParked` 比对 + `releaseParked` 清空。
+  - `Gameplay.afterPotionPolicyChange()`：`releaseParked` + 运行中则 `quickRestartRequested = true; stopQuickSolve();`；`potionRowClick` 两个分支都调它。
+  - `PotionTieredSession.better()` 先比 `forcedUnsatisfied`；`tierDone/cellDone` 提前收工加 `&& !r.forcedUnsatisfied`。
+- **代价/风险/影响**：见 `PLAN-P8.md` P8-6。要点：策略不进 digest 是设计选择，靠停放标签 + 缓存键兜底；改策略会丢弃已暂停的树并重开搜索（正确性要求）；deep 搜索不受影响，仍按旧策略跑完并按旧键落缓存；FORCE 下 tier 0 的预算仍是浪费；强制瓶数超过 `tierCount` 上限时如实报无解。
+- **验收**：见 P8-6 三条。日志里 `RELEASED … the potion policy changed` 与改策略后新开的 `quick search:` 行可证明生效。

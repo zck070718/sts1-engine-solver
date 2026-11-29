@@ -320,9 +320,47 @@ public final class Limits {
         return next;
     }
 
-    /** The panel label for the potion switch, carrying the live state. */
+    /**
+     * m00448 (user m00796): how long a parked (stopped) search keeps its tree alive.
+     *
+     * <p>A paused job holds the whole frontier -- every node carries a cloned world -- so it must not
+     * sit in memory forever: the tree is released after this many seconds of idling, or as soon as the
+     * board moves (turn / HP / block / hand / belt), whichever comes first. 0 disables the timeout.
+     */
+    public static long parkTtlMs() {
+        String v = read("search.parkTtlSeconds", "600").trim();
+        try {
+            long s = Long.parseLong(v);
+            return s <= 0L ? 0L : s * 1000L;
+        } catch (Throwable t) {
+            return 600000L;
+        }
+    }
+
+    /**
+     * m00448 (user m00448 #2): the per-slot directive, raw ({@code <potionId>:<MODE>}), "" when unset.
+     *
+     * <p>Stored here, not in {@link PotionPolicy}, because limits.txt/settings.txt parsing and writing
+     * already live in this class; the semantics of the value stay in PotionPolicy.
+     */
+    public static String potionDirective(int slot) {
+        return read("potions.directive." + slot, "");
+    }
+
+    /** m00448: save one slot's directive ("<potionId>:<MODE>", "" clears it). */
+    public static void setPotionDirective(int slot, String value) {
+        write("potions.directive." + slot, value == null ? "" : value);
+    }
+
+    /** m00448: the whole-belt ban, the old {@code search.potions=ban} switch, without the toggle. */
+    public static void setPotionsBanned(boolean banned) {
+        potionsForced = null;
+        write("search.potions", banned ? "ban" : "allow");
+    }
+
+    /** The panel label for the potion switch, carrying the live state (m00448: three-state). */
     public static String potionsLabel() {
-        return potionsOffered() ? "\u836f\u6c34: \u5141\u8bb8" : "\u836f\u6c34: \u7981\u7528";
+        return PotionPolicy.summaryLabel();
     }
 
     /**

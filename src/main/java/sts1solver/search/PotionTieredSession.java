@@ -61,7 +61,8 @@ public final class PotionTieredSession {
     /** Beams narrow -> wide, the same ladder the untiered portfolio runs. */
     private final int[] ladder;
     private final int layers;
-    private final long budgetMs;
+    /** m00448: not final -- resume() hands the job a whole new round of budget. */
+    private long budgetMs;
     private final int maxNodes;
     /** Potion-use ceiling per tier; a single MAX_VALUE entry means "untiered / all potions". */
     private final int[] limits;
@@ -86,6 +87,13 @@ public final class PotionTieredSession {
     private int expansionsDone;
     private boolean finished;
     private volatile boolean stopRequested;
+    /**
+     * m00448 (user m00448 #1): the job was stopped / its budget ran out with cells left. Everything
+     * (the running Solver.Session included) stays alive so the next press resumes; the best COMPLETE
+     * line is still returned as a pause snapshot, exactly as it used to be handed out on stop.
+     */
+    private boolean paused;
+    private long pausedAt;
     private int tiersRan;
     /** P7b: the running cell's own time budget / node cap (0 = uncapped), for the log and hint. */
     private long cellBudgetMs;
@@ -289,7 +297,9 @@ public final class PotionTieredSession {
         long elapsed = System.currentTimeMillis() - this.startedAt;
         long left = this.budgetMs - elapsed;
         if (left <= 300L) {
-            this.finishAll("time");
+            // m00448: out of budget is a pause, not an ending -- the cells already run keep their
+            // results and the next press continues from the next cell.
+            this.pause("time");
             return false;
         }
         int beam = tierBeam(this.ladder[this.rung], this.tier);
@@ -377,8 +387,19 @@ public final class PotionTieredSession {
         }
     }
 
-    /** Net HP first (the panel's ruler); on an exact tie, the line that drank fewer potions wins. */
+    /**
+     * Net HP first (the panel's ruler); on an exact tie, the line that drank fewer potions wins.
+     *
+     * <p>B222 (user m01003): a line that satisfies the FORCE directive outranks one that does not,
+     * whatever the net. Tiers are searched separately, so tier 0 (no potion) always produces the best
+     * net while never drinking a forced bottle; merging by net alone therefore threw the compliant
+     * tier-1 answer away and the job reported "no solution under the current policy" even though a
+     * valid line existed.
+     */
     private static boolean better(Solver.Result a, Solver.Result b) {
+        if (a.forcedUnsatisfied != b.forcedUnsatisfied) {
+            return !a.forcedUnsatisfied;
+        }
         if (Solver.better(a, b)) {
             return true;
         }
@@ -386,6 +407,60 @@ public final class PotionTieredSession {
             return false;
         }
         return a.potionsUsed < b.potionsUsed;
+    }
+
+    /**
+     * m00448: stop with the tree intact. Rows that already finished keep their results; the running
+     * cell keeps its own frontier and is resumed with {@link #resume(long)}.
+     */
+    private void pause(String why) {
+        if (this.finished || this.paused) {
+            return;
+        }
+        // No node accounting here: the running cell stays alive and resume() continues it, so its
+        // nodes are still counted through nodes() (nodesDone + current.nodes()). Adding them now would
+        // count the same work twice after the second pause.
+        if (this.current != null) {
+            this.merge(this.current.result());
+        }
+        this.paused = true;
+        this.pausedAt = System.currentTimeMillis();
+        Log.info("potion job paused (m00448): why=" + why
+                + " cell=" + (this.current == null ? "-" : (cellIndex() + 1) + "/" + totalCells())
+                + " best=" + (this.best == null ? "none" : ("net=" + Solver.netOf(this.best)
+                        + " potions=" + this.best.potionsUsed + " win=" + this.best.win)));
+    }
+
+    /** m00448: true while the job waits for {@link #resume(long)}. */
+    public boolean paused() {
+        return this.paused;
+    }
+
+    /**
+     * m00448 (user m00448 #1): continue with a fresh budget. The idle span is handed back and the
+     * running cell gets the whole extra round (the cell's own deadline is what stops it, so the extra
+     * milliseconds have to reach it, not just the outer job).
+     */
+    public boolean resume(long extraMs) {
+        if (this.finished || !this.paused) {
+            return false;
+        }
+        long now = System.currentTimeMillis();
+        long idle = Math.max(0L, now - this.pausedAt);
+        this.paused = false;
+        // The job's own stop flag must be cleared too: advance() forwards it to the running cell on
+        // every slice, so leaving it set would stop the resumed cell again on its first slice.
+        this.stopRequested = false;
+        this.startedAt += idle;
+        if (extraMs > 0L) {
+            this.budgetMs += extraMs;
+        }
+        if (this.current != null) {
+            this.current.resume(extraMs);
+        }
+        Log.info("potion job resume (m00448): +" + extraMs + "ms cell="
+                + (this.current == null ? "-" : (cellIndex() + 1) + "/" + totalCells()));
+        return true;
     }
 
     private void finishAll(String why) {
@@ -422,12 +497,17 @@ public final class PotionTieredSession {
         this.logTier(r);
         this.current = null;
         if (this.stopRequested) {
-            this.finishAll("stopped");
+            // m00448: the cell that just finished is complete, so it is kept (merged above); the job
+            // itself is paused so 继续 runs the remaining tiers instead of starting over.
+            this.pause("stopped");
             return;
         }
         // A proven-optimal win, or a win that costs nothing on the shared ruler, cannot be improved
         // by drinking more potions; the later tiers would only re-search the same fight.
-        if (r != null && r.win && (r.provenOptimal || Solver.netOf(r) <= 0)) {
+        // B222 (user m01003): only a line that actually obeys the FORCE directive may stop the ladder --
+        // "wins for free without the forced potion" is exactly the answer the policy forbids.
+        if (r != null && r.win && !r.forcedUnsatisfied
+                && (r.provenOptimal || Solver.netOf(r) <= 0)) {
             this.finishAll("proven");
             return;
         }
@@ -450,10 +530,11 @@ public final class PotionTieredSession {
         this.logCell(r);
         this.current = null;
         if (this.stopRequested) {
-            this.finishAll("stopped");
+            this.pause("stopped");
             return;
         }
-        if (r != null && r.win && (r.provenOptimal || Solver.netOf(r) <= 0)) {
+        if (r != null && r.win && !r.forcedUnsatisfied
+                && (r.provenOptimal || Solver.netOf(r) <= 0)) {
             this.finishAll("proven");
             return;
         }
@@ -466,20 +547,24 @@ public final class PotionTieredSession {
         if (this.finished) {
             return true;
         }
+        if (this.paused) {
+            return false;
+        }
         if (this.current == null) {
             if (this.stopRequested) {
-                this.finishAll("stopped");
-                return true;
+                // m00448: pausing with no cell running (between cells) keeps the finished cells.
+                this.pause("stopped");
+                return false;
             }
             if (this.cellMode) {
                 if (!this.startCell()) {
-                    return true;
+                    return this.finished;
                 }
             } else {
                 long left = this.budgetMs - (System.currentTimeMillis() - this.startedAt);
                 if (this.tier > 0 && left <= 250L) {
-                    this.finishAll("time");
-                    return true;
+                    this.pause("time");
+                    return false;
                 }
                 this.startTier();
             }
@@ -488,6 +573,11 @@ public final class PotionTieredSession {
             this.current.requestStop();
         }
         if (!this.current.advance(Math.max(4L, sliceMs))) {
+            // m00448: the running cell can be paused (stop / budget) -- the job pauses with it,
+            // keeping its frontier for the next 继续.
+            if (this.current != null && this.current.paused()) {
+                this.pause("cell");
+            }
             return false;
         }
         Solver.Result r = this.current.result();

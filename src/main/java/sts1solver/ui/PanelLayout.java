@@ -178,6 +178,55 @@ public final class PanelLayout {
         return inside(mx, my, r[0], r[1], r[2], r[3]) ? indexOf("hide") : -1;
     }
 
+    /** m00448: height of one row in the potion popup. */
+    public static float potionRowHeight(float scale) {
+        return 26.0f * scale;
+    }
+
+    /**
+     * m00448 (user m00448 #2): the per-slot potion popup, drawn to the LEFT of the panel.
+     *
+     * <p>It is a popup on purpose: the grid stays 2 x 5 (a sixth row would push the whole panel down
+     * for something that is only open while the pointer is there). Anchored on the 药水 button and
+     * clamped into the screen, so it can never be drawn off an edge and become unclickable.
+     *
+     * @param rows 1 (whole belt) + belt slots, see Gameplay.potionMenuRows()
+     * @return {x, y, width, height} in game coordinates
+     */
+    public static float[] potionMenuRect(int rows, float screenWidth, float screenHeight, float scale) {
+        int n = Math.max(1, rows);
+        float w = width(scale);
+        float h = n * potionRowHeight(scale) + 10.0f * scale;
+        float[] b = rect(indexOf("potion"), screenWidth, screenHeight, scale);
+        float x = x0(screenWidth, scale) - w - 8.0f * scale;
+        if (x < 8.0f * scale) {
+            x = 8.0f * scale;
+        }
+        float y = b[1] + b[3] - h;
+        if (y < 8.0f * scale) {
+            y = 8.0f * scale;
+        }
+        return new float[]{x, y, w, h};
+    }
+
+    /** Row under the pointer inside the potion popup, or -1 (row 0 is the top row). */
+    public static int potionMenuHit(float mx, float my, int rows, float screenWidth, float screenHeight,
+                                    float scale) {
+        float[] r = potionMenuRect(rows, screenWidth, screenHeight, scale);
+        if (!inside(mx, my, r[0], r[1], r[2], r[3])) {
+            return -1;
+        }
+        float top = r[1] + r[3] - 5.0f * scale;
+        int i = (int)((top - my) / potionRowHeight(scale));
+        if (i < 0) {
+            i = 0;
+        }
+        if (i >= rows) {
+            i = rows - 1;
+        }
+        return i;
+    }
+
     private static boolean inside(float mx, float my, float x, float y, float w, float h) {
         return mx >= x && mx <= x + w && my >= y && my <= y + h;
     }

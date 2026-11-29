@@ -100,6 +100,13 @@ public final class Legal {
                 if (!PotionBook.usable(p)) {
                     continue;
                 }
+                // m00448 (user m00448 #2): the per-slot policy. SMART leaves the potion as an optional
+                // branch, FORCE keeps it (the search must drink it somewhere in the line, see
+                // Solver.Session.mustUse) and DISABLED hides this bottle only -- the per-slot version
+                // of the old whole-belt ban.
+                if (!sts1solver.search.PotionPolicy.allowsUse(s, p.ID)) {
+                    continue;
+                }
                 // Escape is a POLICY, not a potion that happens to be in the belt: when the policy
                 // denies leaving, the Smoke Bomb must not even be enumerated.
                 if ("SmokeBomb".equals(p.ID) && !EscapePolicy.offersEscape()) {
