@@ -252,6 +252,12 @@ public final class Gameplay {
     private static long parkedAt;
     /** m00448 (user m00796): stable digest of the board the last 计算 was pressed on. */
     private static String lastSolveDigest;
+    /**
+     * B223 (user m01156): the cache key whose PAUSED-SNAPSHOT answer was just shown. A snapshot that
+     * already walks the battle to its end is an answer and may be cached, but showing it twice in a
+     * row would make it impossible to search the same board again without first changing the board.
+     */
+    private static String cacheShownKey;
     // B42: an autopilot replan is the SAME search as F8, not a 4 s guess. It runs in slices with the
     // full budget (A0) and is adopted when it finishes; the flags let finishQuick() word it right and
     // let the autopilot know a search is in flight (so it does not read "no plan" as "nothing found").
@@ -852,11 +858,26 @@ public final class Gameplay {
         // m00448 (user m00796): once 计算 is pressed on a DIFFERENT board, answers cached for the old
         // one can never be asked for again (a save-scum restores the same digest, so it is kept).
         String stableNow = Digest.stable(digest);
-        if (lastSolveDigest != null && !lastSolveDigest.equals(stableNow)) {
+        boolean boardMoved = lastSolveDigest != null && !lastSolveDigest.equals(stableNow);
+        if (boardMoved) {
             PlanCache.retain(digest);
         }
         lastSolveDigest = stableNow;
         String cacheKey = PlanCache.key(digest, AbstractDungeon.ascensionLevel, EscapePolicy.mode().label + "|" + PotionPolicy.cacheTag(), origin == null ? "?" : origin.describe());
+        // B223 (user m01156/m01260): a snapshot that already reached the end of the fight is cached
+        // by finishQuick, so a save-scum gets it back. It is shown ONCE only -- the next press on the
+        // same board searches again, otherwise the board could never be re-solved without moving it.
+        boolean shownOnce = false;
+        if (cacheKey.equals(cacheShownKey)) {
+            Solver.Result again = PlanCache.peek(cacheKey);
+            shownOnce = again != null && again.pausedSnapshot;
+            cacheShownKey = null;
+            if (shownOnce) {
+                // Consume it: the answer was already displayed, so this press must search again.
+                PlanCache.remove(cacheKey);
+                Log.info("plan cache (B223): the snapshot answer was already shown for this board; consumed it and searching again");
+            }
+        }
         Solver.Result cached = PlanCache.get(cacheKey);
         if (cached != null && cached.forcedUnsatisfied) {
             // m00448: an entry stored before a FORCE directive existed cannot satisfy it now.
@@ -866,6 +887,9 @@ public final class Gameplay {
             Log.warn("plan cache: hit rejected, does not fit the live hand | digest=" + digest);
             cached = null;
         }
+        Log.info("plan cache (B223): lookup digest=" + Integer.toHexString(stableNow.hashCode())
+                + " boardMoved=" + boardMoved + " entries=" + PlanCache.size()
+                + " shownOnce=" + shownOnce + " accepted=" + (cached != null));
         if (cached != null) {
             plan = cached;
             planBuiltAt = now();
@@ -874,9 +898,15 @@ public final class Gameplay {
             lastRisk = null;
             lethalConfirmed = false;
             Gameplay.syncMarkers();
-            status = "\u7f13\u5b58\u547d\u4e2d\uff08\u672a\u91cd\u65b0\u641c\u7d22\uff09";
+            if (cached.pausedSnapshot) {
+                // B223: a snapshot answer is shown once; the next press searches the same board.
+                cacheShownKey = cacheKey;
+                status = "\u7f13\u5b58\u547d\u4e2d\uff08SL \u524d\u7684\u5feb\u7167\u7b54\u6848\uff0c\u672a\u91cd\u65b0\u641c\u7d22\uff09\u00b7 \u518d\u70b9\u300c\u8ba1\u7b97\u300d\u91cd\u65b0\u641c\u7d22";
+            } else {
+                status = "\u7f13\u5b58\u547d\u4e2d\uff08\u672a\u91cd\u65b0\u641c\u7d22\uff09";
+            }
             Hud.set(Gameplay.lines());
-            Log.info("solve: cache hit, steps=" + cached.plan.size() + " ascension=" + AbstractDungeon.ascensionLevel + " | digest=" + digest);
+            Log.info("solve: cache hit, steps=" + cached.plan.size() + " snapshot=" + cached.pausedSnapshot + " ascension=" + AbstractDungeon.ascensionLevel + " | digest=" + digest);
             if (autoplayArmed) {
                 Gameplay.beginAutoplay(autoplayReason == null ? "自动出牌" : autoplayReason);
             }
@@ -1543,8 +1573,20 @@ public final class Gameplay {
         quickReason = null;
         // m00448: only a CONVERGED answer is cached (user m00448 #5). A pause snapshot is not final --
         // caching it is exactly what made a second 计算 press return "缓存命中" instead of continuing.
-        if (key != null && !wasPaused) {
+        // B223 (user m01156/m01260): "没算完" means the LINE has not finished the fight. A snapshot
+        // whose line walked to the end (win or death, Result.lineFinished) IS an answer -- and the only
+        // one a save-scum can get back, since the parked tree pins the player object and is released.
+        // It is cached flagged as a snapshot, so startQuickSolve shows it once and then searches again.
+        boolean snapshotAnswer = wasPaused && (r.lineFinished || r.win);
+        if (key != null && (!wasPaused || snapshotAnswer)) {
+            if (wasPaused) {
+                r.pausedSnapshot = true;
+            } else {
+                r.pausedSnapshot = false;
+            }
             PlanCache.put(key, r);
+            Log.info("plan cache (B223): stored " + (wasPaused ? "a snapshot whose line ends the fight" : "a converged answer")
+                    + " steps=" + r.plan.size() + " win=" + r.win);
         }
         riskNote = "";
         plan = r;
@@ -1581,9 +1623,15 @@ public final class Gameplay {
         }
         if (wasPaused) {
             // The snapshot is a display answer, not a final one: keep saying so next to the headline.
-            status = sts1solver.search.PlanText.headline(r)
-                    + "　（未算完，已保留现场 · 点「计算」继续，再给一轮预算"
-                    + (grantedMs > 0L ? "，此前已 +" + (grantedMs / 1000) + "s" : "") + "）";
+            if (snapshotAnswer) {
+                // B223: this line did finish the fight, so it is a real answer (cached, shown once).
+                status = sts1solver.search.PlanText.headline(r)
+                        + "　（快照：这条线已打到战斗结束 · 已缓存，SL 后只显示一次 · 再点「计算」继续加深）";
+            } else {
+                status = sts1solver.search.PlanText.headline(r)
+                        + "　（未算完，已保留现场 · 点「计算」继续，再给一轮预算"
+                        + (grantedMs > 0L ? "，此前已 +" + (grantedMs / 1000) + "s" : "") + "）";
+            }
         }
         if (wasReplan) {
             exhaustedReplans = 0;

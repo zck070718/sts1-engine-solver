@@ -3274,7 +3274,20 @@ user m00005「查看最新日志，分析内存占用过大的原因」→ m0043
 - **Q2 根因**：`canResumeParked` 只比 digest（局面），不看策略 ⇒ 改策略后点「计算」走 `RESUMED` 旧树（旧 `mustUse`），且续算分支用当前策略重建 `quickCacheKey`，`finishQuick` 把旧策略答案写进新键。
 - **Q1 真缺陷**：`PotionTieredSession.merge()/better()` 只比 net，tier 0（不喝药）net 最优但违反 FORCE ⇒ 合规 tier 1 被丢，误报「无解」；`tierDone/cellDone` 提前收工也没看 `forcedUnsatisfied`。
 - **改法**：`Gameplay.parkedPolicy` + `canResumeParked` 比对 + `releaseParked` 清空；新增 `afterPotionPolicyChange()`（释放停放树，运行中则 `quickRestartRequested + stopQuickSolve`），`potionRowClick` 两分支调用；`better()` 先比 `forcedUnsatisfied`，两处提前收工加 `&& !r.forcedUnsatisfied`。详见 `PLAN-P8.md` P8-6、`PLAN-BUGS.md ### B222`。
-- **构建/安装**：`tools\build.ps1` → 150 源文件、574 entries、**1,355,450 B**、BUILD OK；`tools\install.ps1 -SkipBuild` → `INSTALL OK`，sha256 `2A50178400373A67028B68471E1E78B73D14D34093A8E434AD5495C5B1EB9879`。**未跑门禁**（用户自测口径）。上两条 B220/B221 条目里的 1,355,218 B 与 `6D87…` 已由本条目取代。
+- **构建/安装**：`tools\build.ps1` → 150 源文件、574 entries、**1,355,450 B**、BUILD OK；`tools\install.ps1 -SkipBuild` → `INSTALL OK`，sha256 `2A50178400373A67028B68471E1E78B73D14D34093A8E434AD5495C5B1EB9879`。**未跑门禁**（用户自测口径）。上两条 B220/B221 条目里的 1,355,218 B 与 `6D87…` 已由本条目取代；本条的 1,355,450 B/`2A50…` 又由下文 B223 条目取代。
 - **代价/风险**：策略仍不进 digest（它不是局面），靠停放标签与缓存键兜底；改策略会丢弃已暂停的树（正确性要求）；deep 搜索不受 `afterPotionPolicyChange` 影响；FORCE 的 tier 0 预算仍浪费；强制瓶数 > tier 上限时如实报无解。
 - **验收**：设置一瓶 FORCE → 再点「计算」→ 日志先 `RELEASED … the potion policy changed` 再新开 `quick search`，面板不再是旧线；若该瓶可喝，计划里出现它且不报「无解」。
 - **发布（user m01091）**：`docs/WORKSHOP-DESCRIPTION.md` 版本行改 1.0.20 并加 changelog，功能条目改写「药水策略（逐瓶三态）」与「随时停止与续算」；工坊暂存 `D:\mods-workshop\sts1-engine-solver` 的 `content\sts1-engine-solver.jar` 换成本次 1,355,450 B（同 sha `2A501784…B9879`），`config.json`（GBK/936 无 BOM，5,575 B，备份 `config.json.bak-20261129b`）同步 description 与 changeNote。Git 提交 `41d4920`，`tools/push-github.ps1` 打印 `PUSH OK`（`git ls-remote` 复核 41d4920）。工坊上传第一次 `Workshop item update failed. SteamResult=Fail`，原样重跑一次即 `Successfully updated workshop item!`（条目 3839053516）。
+
+### 2026-11-29 B223：SL 之后拿不到 SL 前的最优路线（user m01156/m01260）
+
+用户 m01156：设计上 SL 之后第一次点「计算」应给出 SL 前算完的最优路线（缓存），下一次点才重算；实测 SL 后局面不变却直接重算，怀疑 SL 被误判成「局面改变」。m01260 裁决：①1e9 ms 是「无上限」挡位，只要其他挡位正常即可；②修。
+
+- **结论：不是误判局面改变，而是暂停快照从未进缓存**。`solver.log` 全量 grep `cache hit|plan cache|hit rejected|dropped` = 0 条；18:30 已有 `win=true net=23`、114 步胜线。唯一写入点 `Gameplay:1546` `if (key != null && !wasPaused) PlanCache.put(key, r);`，而那 10 次结束全部 `wasPaused=true`。SL 后 `parkedPlayer != AbstractDungeon.player` ⇒ 停放树按设计释放，既不能续算也无缓存 ⇒ 从零重搜。`origin.describe()` 两次完全一致，排除 key 因 mod 内容变化。
+- **改法**（`PLAN-P8.md` P8-7、`PLAN-BUGS.md ### B223`）：`finishQuick` 缓存条件放宽为「算完，或快照的线已打到战斗结束（`r.lineFinished || r.win`）」，并给该结果标 `r.pausedSnapshot=true`；新增 `Gameplay.cacheShownKey` + `PlanCache.peek/remove`，快照答案只显示一次，同一局面下一次点击消费该条目并重新搜索；状态文案「缓存命中（SL 前的快照答案，未重新搜索）· 再点「计算」重新搜索」与快照收尾文案「快照：这条线已打到战斗结束 · 已缓存，SL 后只显示一次」；新增 `plan cache (B223): lookup digest=… boardMoved=… entries=… shownOnce=… accepted=…` 诊断行。
+- **预算挡位核对**（m01260 第 1 条）：`ui/Budget.java:20` `SECONDS={0,60,120,300,600}`；`ui/DeepBudget.java:38` `UNLIMITED=1e9`、`:55-64` `<=0 → UNLIMITED`，否则 clamp(10,600)、boss ×2（仍 ≤600）、×1000。只有 0 挡是不限，其余 60/120/300/600 秒按挡位生效，节点挡同理，无越界。
+- **构建/安装**：`tools\build.ps1` → 150 源文件、574 entries、**1,356,172 B**、BUILD OK；`tools\install.ps1 -SkipBuild` → `INSTALL OK`，sha256 `E1237A0DEF31DC63F39981EEB288D21BD68FFDEA6757614B8A419E5B4DF4F6B5`。**未跑门禁**（用户自测口径）。工坊暂存与 GitHub 仍停在 1.0.20 / 1,355,450 B（未发布本次改动）。
+- **代价/风险**：多一条缓存条目（仍 64 条 FIFO）；每次点击多一次 `peek`（仅 key 相等时）与一行日志；只有 SL 回到**完全相同**局面才命中；以死亡收尾的快照也会被缓存一次（如实显示负收益）；`retain` 行为不变。
+- **验收**：同局面算到暂停（线已 win）→ SL 回同一局面 → 点「计算」显示「缓存命中（SL 前的快照答案…）」；再点 → 日志 `consumed it and searching again` 并进入新搜索；暂停时线没打完 → SL 后不显示缓存、直接重搜。
+
+- **发布（user m01385）**：版本 1.0.21。`docs/WORKSHOP-DESCRIPTION.md` 加 1.0.21 说明；`resources/ModTheSpire.json` `version` 1.0.19→1.0.21（1.0.20 发布时漏改，本次一并修正，jar 内 `/sts1-engine-solver.version` 与游戏内 mod 列表都读这里）；重新构建 → **1,356,173 B**、BUILD OK；`tools\install.ps1 -SkipBuild` → `INSTALL OK`，sha256 `838A660D…088F`；工坊暂存 jar 换成该文件，`config.json`（GBK/936 无 BOM，5,320 B，备份 `config.json.bak-20261129c`）同步 description 与 changeNote（1.0.21 说明）。上传第一次 `SteamResult=Fail`，原样重跑即 `Successfully updated workshop item!`（条目 3839053516）。Git 提交见下方发布条，`tools/push-github.ps1` 打印 `PUSH OK`。

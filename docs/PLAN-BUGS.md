@@ -5736,9 +5736,9 @@ src/main/java/sts1solver/drive/Driver.java：
 | `ui/PanelLayout.java` | `potionRowHeight/potionMenuRect/potionMenuHit` |
 | `ui/Panel.java` | `potionMenuOpen/potionMenuHover`、开合与命中、`drawPotionMenu`、`activate("potion")` 改为开合 |
 | 缓存（m00796） | `search/PlanCache.java` 新增 `retain(stateDigest)`（只留当前局面 key，日志 `plan cache (m00448): dropped N entries…`）；`Gameplay.lastSolveDigest` + `startQuickSolve` 在拼键前按 digest 变化触发 retain（SL 同 digest 不释放）；`Limits.parkTtlMs()`（`search.parkTtlSeconds`，默认 600）+ `maintainParked()` 的 stamp 变化/超时释放 |
-| 构建 | `tools\build.ps1`：150 源文件、574 entries、**1,355,450 B**、BUILD OK（2026-11-29，含缓存释放、B221、B222）；`tools\install.ps1 -SkipBuild` → `INSTALL OK`（sha256 `2A50178400373A67028B68471E1E78B73D14D34093A8E434AD5495C5B1EB9879`） |
+| 构建 | `tools\build.ps1`：150 源文件、574 entries、**1,356,172 B**、BUILD OK（2026-11-29，含缓存释放、B221、B222、B223）；`tools\install.ps1 -SkipBuild` → `INSTALL OK`（sha256 `E1237A0DEF31DC63F39981EEB288D21BD68FFDEA6757614B8A419E5B4DF4F6B5`） |
 
-**未跑门禁**（user m00732/m00005 自测口径）。安装：B220 首次安装被运行中的游戏拒写，关游戏后 `INSTALL OK`；B221、B222 均已重新安装（当前 jar 1,355,450 B）。
+**未跑门禁**（user m00732/m00005 自测口径）。安装：B220 首次安装被运行中的游戏拒写，关游戏后 `INSTALL OK`；B221、B222、B223 均已重新安装（当前 jar 1,356,172 B，sha256 `E1237A0D…F6B5`）。
 
 ### B220-4 缓存不会释放（user m00796）
 
@@ -5776,3 +5776,16 @@ src/main/java/sts1solver/drive/Driver.java：
   - `PotionTieredSession.better()` 先比 `forcedUnsatisfied`；`tierDone/cellDone` 提前收工加 `&& !r.forcedUnsatisfied`。
 - **代价/风险/影响**：见 `PLAN-P8.md` P8-6。要点：策略不进 digest 是设计选择，靠停放标签 + 缓存键兜底；改策略会丢弃已暂停的树并重开搜索（正确性要求）；deep 搜索不受影响，仍按旧策略跑完并按旧键落缓存；FORCE 下 tier 0 的预算仍是浪费；强制瓶数超过 `tierCount` 上限时如实报无解。
 - **验收**：见 P8-6 三条。日志里 `RELEASED … the potion policy changed` 与改策略后新开的 `quick search:` 行可证明生效。
+
+### B223 SL 之后拿不到 SL 前的最优路线（user m01156/m01260，2026-11-29）
+
+- **问题**：m01156 用户回忆设计——SL 之后第一次点「计算」应给出 SL 前算完的最优路线（缓存），下一次点才重算；实测 SL 后局面不变，点「计算」直接重算。用户猜测 SL 被误判成「局面改变」导致缓存被清；可接受「不能从 SL 前的缓存续算」，不接受 SL 后不给 SL 前的最优路线。m01260：①1e9 ms 是「无上限」挡位，确认其他挡位正常即可；②修。
+- **证据（不是误判局面改变，而是快照从未进缓存）**：`C:\Users\YOKI\sts1-engine-solver\solver.log`（3,563,425 B，末行 18:53:21）全量 grep `cache hit|plan cache|hit rejected|dropped .* entries` = **0 条**；18:30 已经 `win=true net=23`、114 步胜线，缓存仍空。唯一写入点 `Gameplay.java:1546` `if (key != null && !wasPaused) PlanCache.put(key, r);`，而 18:30–18:53 的 10 次结束全是 `wasPaused=true`（`quick search: PAUSED (m00448)`）。18:52:49 SL → 18:52:54 `quick search: started … round=0`（无 `RESUMED`，因为 `parkedPlayer != AbstractDungeon.player`，停放树按设计释放），且无缓存可命中 ⇒ 只能从零重搜。`origin.describe()`（缓存键里的内容认证串）在 18:52:35 与 18:52:54 完全一致，排除 key 因 mod 内容变化；`Digest.ofCurrent()` 不含 RNG/种子/楼层，SL 回同一局面 digest 相同。
+- **根因**：①用户 m00448 的「没算完的计划不要给出」被实现成「暂停快照一律不缓存」，于是 SL 前那份**已经走完整场战斗**的线也一起被丢掉；②缓存命中没有「只给一次」，一旦写入同局面永远命中（问题 1 的复现路径）；③续算绑 `player` 对象，SL 后必然失效。
+- **修法**：见 `PLAN-P8.md` P8-7。要点：`snapshotAnswer = wasPaused && (r.lineFinished || r.win)` 时也缓存并标 `pausedSnapshot`；`cacheShownKey` + `PlanCache.peek/remove` 让快照答案只显示一次；状态文案区分「SL 前的快照答案」；加 `plan cache (B223): lookup …` 诊断行。不改续算绑对象，不改 `retain`，不改预算挡位。
+- **代价/风险/影响**：见 P8-7 同名小节。要点：多一条缓存与一次 `peek`；只有 SL 回到完全相同局面才命中；以死亡收尾的快照也会被缓存一次（如实显示负收益）。
+- **验收**：见 P8-7 四条（含 60/120/300/600 秒档位核对）。
+
+- **预算挡位核查（m01260 第 1 条）**：`ui/Budget.java:20` `SECONDS={0,60,120,300,600}`、`:21` `NODES={0,100000,200000,400000,1000000}`；`ui/DeepBudget.java:38` `UNLIMITED=1000000000L`、`:55-64` `settingsSeconds<=0 → UNLIMITED`，否则 `clamp(10,600)` 后 boss ×2（仍 ≤600）再 ×1000。⇒ 只有 0 挡是 1e9（不限），60/120/300/600 分别 60/120/300/600 秒（boss 翻倍，600 挡封顶 600 秒），节点挡同理，无越界。
+
+- **发布（user m01385，1.0.21）**：`docs/WORKSHOP-DESCRIPTION.md` 版本行改 1.0.21 并加本版说明；`resources/ModTheSpire.json` 的 `version` 由 1.0.19（1.0.20 漏更）改为 1.0.21，重新 `tools\build.ps1` → 150 源文件、574 entries、**1,356,173 B**，`tools\install.ps1 -SkipBuild` → `INSTALL OK`（sha256 `838A660D7DFDA673BCB9DF79D02E55BC237247EE978E31B00A024B89C2EF088F`）；工坊暂存 `content\sts1-engine-solver.jar` 同步该 jar，`config.json`（GBK/936 无 BOM，5,320 B，备份 `config.json.bak-20261129c`）同步 description 的版本行与 changeNote；上传第一次 `Workshop item update failed. SteamResult=Fail`，重跑即 `Successfully updated workshop item!`（条目 3839053516）。GitHub 同一提交。

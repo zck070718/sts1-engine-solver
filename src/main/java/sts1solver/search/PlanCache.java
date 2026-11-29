@@ -72,6 +72,17 @@ public final class PlanCache {
         return e.result;
     }
 
+    /** B223: the entry for a key without counting a hit/miss (used to inspect an already-shown answer). */
+    public static synchronized Solver.Result peek(String key) {
+        Entry e = key == null ? null : CACHE.get(key);
+        return e == null || e.result == null || e.result.plan.isEmpty() ? null : e.result;
+    }
+
+    /** B223: drop one entry (a snapshot answer that was already shown once is consumed). */
+    public static synchronized boolean remove(String key) {
+        return key != null && CACHE.remove(key) != null;
+    }
+
     public static synchronized void put(String key, Solver.Result result) {
         if (result == null || result.plan.isEmpty()) {
             return;

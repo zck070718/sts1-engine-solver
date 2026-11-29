@@ -12,6 +12,9 @@
 | P8-2 | 药水逐瓶三态（智能/强制/禁用）+ 面板弹层；强制不满足按无解 | ✅ 已实现，jar 已构建，待安装/实机 | 新增 PotionPolicy、Limits、Legal、Solver、Gameplay、Panel、PanelLayout |
 | P8-3 | 删除结束回合的血量/风险闸门（自动模式不再 STOP），只留状态行与日志；加闩锁诊断 | ✅ 已实现，jar 已构建，待安装/实机 | Gameplay |
 | P8-4 | 缓存释放：点「计算」时局面已变则只保留当前局面的计划缓存（SL 同 digest 保留）；停放现场加空闲 TTL | ✅ 已实现，jar 已构建，待安装/实机 | PlanCache / Gameplay / Limits |
+| P8-5 | B221：停止后再点「计算」真正续算（校准后移 + 静态布局指纹） | ✅ 已实现并安装 | Gameplay / Statics / World |
+| P8-6 | B222：药水策略参与搜索（停放标签 + FORCE 优先） | ✅ 已实现并安装 | Gameplay / PotionTieredSession |
+| P8-7 | B223（user m01156/m01260）：SL 后拿回 SL 前的**已打完战斗**的快照答案，且只显示一次，再点必重算 | ✅ 已实现并安装（jar 1,356,172 B），待实机 | Gameplay / PlanCache |
 
 ## P8-1 停止与续算
 
@@ -23,7 +26,7 @@
   - `Session.resume(extra)`：清 done/stopRequested、把暂停期间的墙钟还回 `startedAt`、`budgetMs += extra`、余下每档 `rungDeadlines[i] += extra`、重置停放池预算。
   - `PotionTieredSession` / `PortfolioSession` / `QuickSession` 逐层转发 pause/resume；暂停时**保留 current（含 frontier）与已完成的 cell 结果**，节点计数不重复累加（`nodes() = nodesDone + current.nodes()`）。
   - Gameplay 新增 `parked / parkedDigest / parkedPlayer`：暂停时把 job 停在这里；再点「计算」若 **stable digest 相同 + 同一 player 对象 + 仍在战斗** 就 `resume(quickBudget())`，否则释放现场重开。`parkedPlayer` 用来挡 SL（读档会换 `AbstractDungeon.player`）。
-  - 缓存：只有 converged 结果才 `PlanCache.put`；暂停快照不写缓存（所以第二次点击不会变成「缓存命中」）。
+  - 缓存：只有 converged 结果才 `PlanCache.put`；暂停快照不写缓存（所以第二次点击不会变成「缓存命中」）。**例外见 P8-7**：快照的线已打到战斗结束（`Result.lineFinished`）时写入缓存，但只显示一次。
 - **代价**：暂停期间常驻一份搜索现场（frontier + 每 Node 一份克隆世界），量级等于那次搜索的峰值；只保留一份，遇到局面变化/换玩家/战斗结束/新答案就释放。resume 时多做一次 `rungDeadlines` 数组加法（≤4 项）。
 - **风险**：①`extra` 重复叠加或 `startedAt` 没还回去 ⇒ 续算一开就超时；`resume()` 幂等（非 paused 直接 false）。②暂停快照与「算完」共用 `Result`，靠 `pausedSnapshot` 区分，面板文案必须读它。③SL 后续算不可能（对象换新），已由用户接受。
 - **对 mod 的影响**：面板状态行（见下）；自动出牌按暂停快照照常能走（和以前「停止时采用当前最优线」一致）；搜索结果只多不少；Deep（Shift+F8）停止时也走 snapshot 收尾，不再空转。
@@ -96,6 +99,19 @@
 - **对 mod 的影响**：改完策略立即作废旧答案（面板回到无计划，再点才是新搜索）；FORCE 的搜索结果可能从「无解」变成一条合规线；其余搜索口径不变。
 - **验收**：①设一瓶 FORCE → 再点「计算」→ 日志应出现 `quick search` 新开（无 `RESUMED` 或 `RESUMED` 前先 `released`），面板不再是旧线；②FORCE 一瓶且该瓶可喝 → 结果计划里出现该瓶，不再报「无解」；③改回 SMART → 再点，缓存键变化，不复用强制答案。
 
+## P8-7 SL 后拿回 SL 前的快照答案（B223，user m01156/m01260）
+
+- **目的**：用户的设计是「SL 之后第一次点「计算」给出 SL 前算完的最优路线（缓存），下一次点才重算」。原实现完全不满足：SL 后既不能续算（停放树绑 `player` 对象，读档即释放），也没有缓存可拿（暂停快照从不入缓存），于是每次都从零重搜。
+- **原来怎样**：`finishQuick` 的唯一写入点是 `if (key != null && !wasPaused) PlanCache.put(key, r);` —— 凡是暂停（stop/time/nodes）都不写。而用户所有 10 次结束都是 `wasPaused=true`，`solver.log` 里 `plan cache` 命中/写入行 **0 条**。另一半问题：缓存命中没有「只给一次」的概念，一旦写入，同局面每点都命中，除非先出牌改 digest —— 这正是问题 1 的复现路径。
+- **改后怎样**：
+  - 缓存条件放宽为「算完，**或** 快照的线已打到战斗结束」：`boolean snapshotAnswer = wasPaused && (r.lineFinished || r.win);`，`if (key != null && (!wasPaused || snapshotAnswer))` 才 `put`；暂停快照额外置 `r.pausedSnapshot = true`（收敛答案置 false）。依据 `Solver.Result.lineFinished` 的语义：「the returned line was walked to the end of the battle (win or death)」——即用户 m00518 说的「世界线打完了」。
+  - 一次性显示：新增 `Gameplay.cacheShownKey`。命中一条 `pausedSnapshot` 缓存时显示「缓存命中（SL 前的快照答案，未重新搜索）· 再点「计算」重新搜索」并记住 key；同一 key 的下一次点击先用 `PlanCache.peek` 确认它仍是快照答案，再 `PlanCache.remove` 消费掉并开始新搜索（日志 `plan cache (B223): … consumed it and searching again`）。若该 key 在这期间已被一条**收敛**答案覆盖（`pausedSnapshot=false`），则不消费、照常命中。
+  - 诊断：每次点击打 `plan cache (B223): lookup digest=<hex> boardMoved=<bool> entries=<n> shownOnce=<bool> accepted=<bool>`，用于下次 SL 实测时判断 digest 是否真的变。
+- **代价**：缓存最多多一条（仍受 64 条 FIFO 约束）；每次点「计算」多一次 `size()` 与一行日志（日志走 `Log.info`，非节点循环）；`peek/remove` 是 O(1) `LinkedHashMap` 操作。
+- **风险**：①缓存键是「按下停止那一刻」的完整局面，只有 SL 回到**完全相同**的局面才命中（先出一张牌再停，SL 回到回合起点 → 手牌/能量不同 → 不命中，属合理）；②`lineFinished` 的语义含「线走到死亡」，因此以死亡收尾的快照也会被缓存一次——面板照实显示负收益，与「算完=赢」不是同一回事；③消费条目只影响重算速度，不会给错答案；④`retain`（P8-4）在局面变化时仍会删掉它，行为不变。
+- **对 mod 的影响**：面板多一种命中文案与一种快照收尾文案；SL 后第一次点「计算」立即出线（不耗预算），第二次起才搜索；自动出牌按这条缓存线照常执行；搜索口径不变。
+- **验收**：①同一局面算到暂停（`lineFinished=true` 或有 win）→ SL 回同一局面 → 点「计算」→ 面板「缓存命中（SL 前的快照答案…）」，日志 `plan cache: hit` 与 `plan cache (B223): stored a snapshot whose line ends the fight`；②再点「计算」→ 日志 `consumed it and searching again`，进入新搜索；③暂停时线没打完 → 不缓存，SL 后直接重搜（状态无「缓存命中」）；④把秒数切到 60s/120s/300s/600s 各跑一次，预算行显示的秒数与挡位一致（0=不限）。
+
 ## 回滚
 
 | 改动 | 回滚方式 |
@@ -105,3 +121,4 @@
 | 药水逐瓶 | 删 `potions.directive.*` 行（全部回到 SMART）；`search.potions=ban` 仍是整带禁用 |
 | 药水策略参与搜索 B222 | 删 `parkedPolicy` 判据与 `afterPotionPolicyChange` 调用；`better()` 去掉 `forcedUnsatisfied` 比较，`tierDone/cellDone` 去掉该条件（即回到 B220 行为） |
 | 结束回合闸门 | `decideEndTurnRisk` 恢复 STOP 分支；闩锁诊断只是日志，可整段删除 |
+| SL 快照答案 B223 | `finishQuick` 的缓存条件改回 `!wasPaused`；删 `cacheShownKey` 与 `PlanCache.peek/remove` 调用（方法本身留着无害） |
