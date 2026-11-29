@@ -3220,3 +3220,26 @@ user m00005「查看最新日志，分析内存占用过大的原因」→ m0043
 | 验收 | 用户自测：点 Play 能进主菜单、无 `PatchingException`；进战斗看 `sandbox image: reused` 增长、`distinct` 停在两三百 | ⏳ |
 
 文档：`docs/PLAN-BUGS.md` 末尾 `## B218` 全细节；`docs/PLAN.md` 板块表新增 B218 行，并把 B217 行状态改为「1.0.17 起不来，已被 1.0.18 取代」。
+
+## B219 暴风雨之后还有出牌计划 / 回放线被判不可回放（2026-11-28 定案，2026-11-29 实现；版本 1.0.19）
+
+| 项 | 内容 | 状态 |
+|---|---|---|
+| 现象 | 故障机器人 A20 打时间吞噬者，第 23 回合暴风雨（Tempest，X=52）之后计划还有 3 步；实机当步 52 个闪电球击杀 125 血 BOSS 并换场（`world switched ... plan=73 steps`）。随后新一场搜索跑 146,591ms / 56,626 节点后判深度线不可回放：`plan replay failed at step 69: ... after 1 answer(s) (?) a REWARD screen is still waiting ...`、`replayed 69 of 70 steps, first failure at 69 on 结束回合`、`not offered as a win` | ✅ 已复现（日志 `logs/solver-20261128-195049.log`） |
+| 结论（三处，不是战后奖励屏泄漏） | ①**回放不通过的唯一原因**＝补出来的结束回合步骤没有答案 + 空答案被当成成功（`Solver.finishLine` 补裸 `Action.endTurn()`、`Driver.resolveSelection` REWARD 分支 `chosen.isEmpty()` 直接 true 不关屏）；②计划比实机长＝暴风雨的 evoke 队列未结清，`Driver.combatOver()` 因 `gam.actions` 非空返回 false；③设计缺口＝A20 三层双 BOSS 未分段。原「战后奖励屏泄漏」假设已撤回：那是 Nilry's Codex 每回合结束的三选一，`PostCombatLoot.settle` 全程只跑一次 | ✅ 定案 |
+| 代码（P1 真跳过） | `drive/Driver.java`：`resolveSelection` REWARD 分支空答案改调 `skipCombatCardReward()`；新方法反射点 `CardRewardScreen.skipButton`（`hb.clicked=true` + `update()`），点不动回落 `closeCurrentScreen()+skippedCards()+reset()`，最后校验 `selectionKind()==NONE`；discovery/chooseOne 没有跳过 ⇒ `refused("not-offered")` 返回 false | ✅ |
+| 代码（P2 补步记答案） | `Driver.resolveSelectionHeuristically` 拆出 `heuristicPicks()`；`Solver.finishLine` 对每个等待屏调 `recordAnswers()`（`namesOf/displayNamesOf/uuidsOf/printsOf` + 屏 kind，`|` 连接，`withChoice(...)` 写回）；答不了屏就不补该步、`LINE_FINISHED=false` | ✅ |
+| 代码（P3 诊断分型） | `Solver.answerForReplay`：`!expected && Driver.isAwaitingSelection()` ⇒ `ReplayException("no-answer-for-screen", …)`，不再借 `chain-unfinished` 的 `(?)` 文案 | ✅ |
+| 代码（P4a 结算） | `Driver.settleQueueForFinish(int)`：正常 drain + B102 步进完成，只回答「队列结清没有」，结不清记 `finish-settle-stuck` 并返回 false；只在 `finishLine` 补线前调用，不进节点循环 ⇒ 节点吞吐不变 | ✅ |
+| 代码（P4b 双 BOSS 分段） | 新增 `search/BossSplit.java`：只在 `ascension>=20 && actNum==3 && room instanceof MonsterRoomBoss` 生效；判据三取或——`AbstractDungeon.bossCount` 增量（已镜像，沙箱可见）/ 本段组 `id#类名` 快照变化 / 起始组每只 `isDying|isEscaping|halfDead`；组身份比较串、不比对象（沙箱是克隆），且不读 `bossList`（未镜像，沙箱跑 `onPlayerEntry` 会改实机）。挂点：`Solver.monstersDead/candidates/finishLine`、`Solver.solve/solvePortfolio`（`noteSearchStart` 只在组变了时重快照 ⇒ 第二只 BOSS 的搜索是它自己的战斗）、`Gameplay` 战斗翻转（`noteFightStart`）、`detectWorldSwitch`（`reset`，在 `if (!had) return` 之前）、`maybeAutopilot`（停自动出牌，提示「双 BOSS：第一只已击杀，等第二只上场后点「计算」」） | ✅ |
+| 代码（P5 回滚键） | `search/Limits.java`：`bossSplit()`、`stepSettle()` 均默认 true，settings.txt 可一键关闭，不必重编译 | ✅ |
+| 代价 | P1/P3 常数级；P2 只在补线时跑（≤8 步 × ≤`Limits.screens()` 屏）；P4a 只在补线前跑一次；P4b 让 A20 双 BOSS 搜索提前剪枝（本局首只死后那部分不再算），节点/耗时下降；无新增常驻内存 | ✅ |
+| 风险 | P1 跳过点不动屏 ⇒ 该线判失败（有意，不静默）；P2 答不了屏 ⇒ 线变短并标「没打到结束」；P4b 误判 ⇒ 普通战斗提前收尾，但条件锁死 A20/三层/BOSS 房 + 整组已死或换组或 bossCount 增量，回滚 `bossSplit=off` | ✅ |
+| 对 mod 的实际影响 | 面板尾部步骤出现 `（选：…）`/`（跳过）`；自动出牌在双 BOSS 首只死后主动停手并给提示；Codex 能真跳过；不读 `bossList`、不写实机静态量，与其它 mod 无交互变化 | ✅ |
+| 构建 | `tools/build.ps1`：149 源文件、572 entries、**1,344,488 B**、BUILD OK；`resources/ModTheSpire.json` 1.0.18 → **1.0.19** | ✅ |
+| 安装 | `tools/install.ps1` 被拒：`D:\Steam\steamapps\common\SlayTheSpire\mods\sts1-engine-solver.jar is locked by a running game`（只读探测，未替换任何文件）⇒ 需关游戏与 MTS 启动器后重跑 | ⏳ |
+| 未做 | P0 临时只读日志（用户已批准直接改，判据改用 bossCount/组快照，不再依赖换组时序）；未跑门禁（用户自测，m00732/m00300）；未发布工坊（等实机验收） | — |
+| 验收 | 用户自测：①再打时间老头，日志不再出现 `(?)` + `REWARD screen is still waiting`，深度线不再因空答案作废；②道中 3 怪、多努&德卡照旧算到战斗结束；③A20 三层双 BOSS：首只死时面板收尾，第二只点计算后独立求解 | ⏳ |
+
+文档：`docs/PLAN-BUGS.md` 的 `## B219` 已加「实现记录」表；`docs/PLAN.md` 板块表 B219 行状态改为「已实现，待用户实机验收」。
+

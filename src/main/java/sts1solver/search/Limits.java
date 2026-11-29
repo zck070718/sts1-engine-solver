@@ -181,6 +181,46 @@ public final class Limits {
         return yes("search.deferredRotation", true);
     }
 
+    /**
+     * B219 (user m00005): whether an A20 act-3 double boss fight is solved ONE BOSS AT A TIME.
+     *
+     * <p>A20 puts two bosses on the act-3 map node and the game fights them back to back in the same
+     * room: the first one's death is not the end of the fight, the room simply loads the second from
+     * {@code bossList}. A line that "reaches the end of the battle" therefore used to keep playing
+     * past the first kill -- the search appended 结束回合 steps for a fight that, in the real game,
+     * was already the next boss. On 2026-11-28 that produced a 73-step plan whose step 70 (暴风雨)
+     * killed the Time Eater on the live board while the plan still had three steps for it, and the
+     * appended steps then answered a screen no recorded step had an answer for, so the whole line was
+     * rejected as unreplayable.
+     *
+     * <p>With this on, such a fight is split at the first kill: the search stops there and reports the
+     * line as finished, the autopilot stops, and the second boss is solved by its own 计算. Every
+     * other fight is untouched -- the switch is checked together with
+     * "ascension 20, act 3, boss room", so acts 1-2, single-boss mods and A19 and below still run to
+     * the end of the battle.
+     *
+     * <pre>
+     *   bossSplit=on    # default: stop at the first of the two act-3 bosses
+     *   bossSplit=off   # rollback: simulate straight through both (the old behaviour)
+     * </pre>
+     */
+    public static boolean bossSplit() {
+        return yes("bossSplit", true);
+    }
+
+    /**
+     * B219 (user m00005): whether a step's leftover queue is finished before "the fight is over" is
+     * decided.
+     *
+     * <p>暴风雨 with X=52 leaves 52 lightning orbs' evoke actions in {@code GameActionManager}. The
+     * kill happens inside that queue, so the frame that played the card still reports "not over", and
+     * the search appended 结束回合 steps for a fight that was already won. Draining the queue first
+     * makes that read true. {@code stepSettle=off} restores the old read-it-now behaviour.
+     */
+    public static boolean stepSettle() {
+        return yes("stepSettle", true);
+    }
+
     /** Branch cap for one open screen, from the kind the engine reports. */
     public static int choiceBranches(sts1solver.drive.Driver.SelectionKind kind, int floor) {
         int cap;

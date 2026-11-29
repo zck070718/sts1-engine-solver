@@ -345,6 +345,42 @@ public final class Driver {
     }
 
     /**
+     * B219 (user m00005): finish the queue a step left behind, before anyone asks "is the fight over?".
+     *
+     * <p>暴风雨 with X=52 queues one evoke per lightning orb. The kills happen INSIDE that queue, so
+     * the frame that played the card still answers "not over" ({@code Driver.combatOver()} returns
+     * false while {@code GameActionManager.actions} is not empty). The search then appended
+     * 结束回合 steps for a fight that was already won on the real board -- the plan came out three
+     * steps longer than the live fight and the replay walked into a screen it had no answer for.
+     *
+     * <p>This drains the queue first: a normal drain plus the step-bounded completion B102 already
+     * uses, so the same world lands in the same state. It does NOT extend the line by itself; it only
+     * makes the "over" question honest. A queue that still refuses to settle is reported and treated
+     * as "do not extend the line", never as "the fight is over".
+     *
+     * @return true when the engine has nothing left to run
+     */
+    public static boolean settleQueueForFinish(int maxSteps) {
+        try {
+            if (settled()) {
+                return true;
+            }
+            Drain d = drain(Math.max(1, maxSteps), 60000L);
+            d = completeIfTruncated(d);
+            if (d.settled) {
+                return true;
+            }
+            Log.warnEvery("finish-settle-stuck", 5000L, "the queue did not settle before the line was"
+                    + " finished (" + settleBlock() + ", " + d.steps + " step(s) run); the line is not"
+                    + " extended past this point");
+            return false;
+        } catch (Throwable t) {
+            Log.warn("settleQueueForFinish failed: " + t);
+            return false;
+        }
+    }
+
+    /**
      * B153 (user m14038/m14215): answering a screen can resume a WHOLE end turn, and the queue behind
      * the answer must be finished before the state is read.
      *
@@ -2903,12 +2939,30 @@ public final class Driver {
 
     /** Answers the open screen with a deterministic best-first choice. */
     public static boolean resolveSelectionHeuristically() {
-        if (selectionKind() == SelectionKind.NONE) {
+        java.util.List<AbstractCard> picks = heuristicPicks();
+        if (picks == null) {
             return true;
+        }
+        return resolveSelection(picks);
+    }
+
+    /**
+     * B219 (user m00005): the cards the heuristic would answer the open screen with, WITHOUT answering.
+     *
+     * <p>{@link #resolveSelectionHeuristically()} picks and then forgets what it picked, so a step the
+     * solver APPENDS to a line (the 结束回合 the search adds to reach the end of the battle) carried no
+     * answer at all: the screen was answered in the sandbox, the plan recorded a bare 结束回合, and the
+     * replay found a screen waiting with no answer for it. This split lets the caller answer AND record.
+     *
+     * @return the cards to pick (an empty list = "answer with nothing"), or null when no screen is open
+     */
+    public static java.util.List<AbstractCard> heuristicPicks() {
+        if (selectionKind() == SelectionKind.NONE) {
+            return null;
         }
         java.util.List<AbstractCard> candidates = selectionCandidates();
         if (candidates.isEmpty()) {
-            return resolveSelection(new java.util.ArrayList<AbstractCard>());
+            return new java.util.ArrayList<AbstractCard>();
         }
         java.util.List<AbstractCard> best = new java.util.ArrayList<AbstractCard>(candidates);
         java.util.Collections.sort(best, new java.util.Comparator<AbstractCard>() {
@@ -2930,7 +2984,7 @@ public final class Driver {
         for (int i = 0; i < best.size() && chosen.size() < want; i++) {
             chosen.add(best.get(i));
         }
-        return resolveSelection(chosen);
+        return chosen;
     }
 
     /**
@@ -3116,7 +3170,11 @@ public final class Driver {
                 // No pump first: the action that opened this screen is FROZEN until the screen
                 // closes (AbstractRoom.update only calls actionManager.update when !isScreenUp).
                 // Answering = exactly what a real click does, then let the action retrieve.
-                boolean ok = chosen.isEmpty() || answerCardReward(chosen.get(0));
+                // B219 (user m00005): "no cards" is 跳过, not success. This branch used to return true
+                // for an empty answer without clicking anything, so the screen stayed open while the
+                // caller believed the step had been answered -- the plan then carried a step whose
+                // screen was still waiting. Skip for real, and fail when the screen does not close.
+                boolean ok = chosen.isEmpty() ? skipCombatCardReward() : answerCardReward(chosen.get(0));
                 drainAfterAnswer();
                 return ok;
             }
@@ -3189,6 +3247,112 @@ public final class Driver {
         } catch (Throwable t) {
             Log.warn("answerCardReward failed: " + t);
             return false;
+        }
+    }
+
+    /**
+     * B219 (user m00005): take the "跳过" of a combat card-reward screen, the way a click does.
+     *
+     * <p>Nilry's Codex opens its three cards with a visible skip button, and skipping is a normal
+     * choice ("take nothing this turn"). The old empty-answer branch treated it as already handled
+     * and returned true without touching the screen, so a plan could carry a step whose screen was
+     * still waiting -- exactly the shape the replay rejected at step 69 of 70 on 2026-11-28.
+     *
+     * <p>Discovery and choose-one screens have no skip (the engine hides the button for them), so
+     * those are refused instead of being closed behind the waiting action's back.
+     *
+     * <p>The click itself is done by reflection because {@code SkipCardButton} is not mirrored by
+     * the sandbox and no bytecode dump of it exists here: we poke its hitbox's public
+     * {@code clicked} flag and run its {@code update()}, which is what the real click path does. When
+     * that does not close the screen (a layout change, a hidden button), fall back to the engine's
+     * own close path plus the screen's bookkeeping and verify the screen really went away. A skip
+     * that cannot be completed is reported as not offered, never as success.
+     */
+    public static boolean skipCombatCardReward() {
+        if (!isCombatCardReward()) {
+            return true;
+        }
+        com.megacrit.cardcrawl.screens.CardRewardScreen r = AbstractDungeon.cardRewardScreen;
+        if (r == null) {
+            return true;
+        }
+        if (!rewardFlag(r, "codex")) {
+            refused("not-offered", "this card reward has no 「跳过」 (only Nilry's Codex does): "
+                    + cardRewardSummary());
+            return false;
+        }
+        if (clickSkipButton(r)) {
+            return true;
+        }
+        try {
+            AbstractDungeon.closeCurrentScreen();
+            r.skippedCards();
+            r.reset();
+        } catch (Throwable t) {
+            Log.warn("skipCombatCardReward close failed: " + t);
+            return false;
+        }
+        if (selectionKind() == SelectionKind.NONE && !isCombatCardReward()) {
+            return true;
+        }
+        refused("not-offered", "the codex skip button did not close the screen (" + cardRewardSummary() + ")");
+        return false;
+    }
+
+    /** B219: one best-effort click on the SkipCardButton; true when that closed the screen. */
+    private static boolean clickSkipButton(com.megacrit.cardcrawl.screens.CardRewardScreen r) {
+        try {
+            Object button = fieldValue(r, "skipButton");
+            if (button == null) {
+                return false;
+            }
+            Object hidden = fieldValue(button, "isHidden");
+            if (hidden instanceof Boolean && ((Boolean) hidden).booleanValue()) {
+                return false;
+            }
+            Object hb = fieldValue(button, "hb");
+            if (hb != null) {
+                java.lang.reflect.Field clicked = fieldOf(hb.getClass(), "clicked");
+                if (clicked != null) {
+                    clicked.setAccessible(true);
+                    clicked.setBoolean(hb, true);
+                }
+            }
+            java.lang.reflect.Method update = button.getClass().getMethod("update");
+            update.invoke(button);
+            return selectionKind() == SelectionKind.NONE && !isCombatCardReward();
+        } catch (Throwable t) {
+            Log.info("skipCombatCardReward: the skip button could not be clicked (" + t + ")");
+            return false;
+        }
+    }
+
+    /** B219: a field by name, walking up the class chain, or null. */
+    private static java.lang.reflect.Field fieldOf(Class<?> type, String name) {
+        for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+            try {
+                java.lang.reflect.Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                return f;
+            } catch (NoSuchFieldException ignored) {
+                // keep walking
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /** B219: read a field by name (null when it is not there). */
+    private static Object fieldValue(Object owner, String name) {
+        if (owner == null) {
+            return null;
+        }
+        try {
+            java.lang.reflect.Field f = fieldOf(owner.getClass(), name);
+            return f == null ? null : f.get(owner);
+        } catch (Throwable t) {
+            return null;
         }
     }
 

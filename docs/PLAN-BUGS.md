@@ -5633,3 +5633,41 @@ src/main/java/sts1solver/drive/Driver.java：
 | 验收 | 用户自测：点 MTS 的 Play 能进主菜单（不再出现 `PatchingException`）；进战斗后看 `sandbox image: reused` 增长、`distinct` 停在两三百。 | ⏳ |
 | 关联 | B217（本 bug 的引入者：1.0.17 新增 `SandboxImage`，是唯一使用 `__result` 的新代码）；B214/B216 无关。 | ✅ |
 
+## B219 A20 三层双 BOSS / Nilry's Codex：回放线被判不可回放（user m00005/m00410/m00421，2026-11-28 定案，2026-11-29 **已实现，待用户实机验收**）
+
+| 项 | 内容 | 状态 |
+|---|---|---|
+| 现象 | 故障机器人 A20 打时间吞噬者（Time Eater）：第 23 回合暴风雨（Tempest，X=52）之后计划里还有 3 步；实机暴风雨的 52 个闪电球当步击杀 125 血 BOSS，`world switched ... plan=73 steps` 换场。随后的新一场搜索跑 146,591ms / 56,626 节点后判深度线不可回放：`plan replay failed at step 69: ... after 1 answer(s) (?) a REWARD screen is still waiting ... (screen=CARD_REWARD ... kind=REWARD awaiting=true)`、`the printed line is shorter (replayed 69 of 70 steps, first failure at 69 on 结束回合)`、`reason=no-live-branches win=false`。同型失败另有 step 5 of 6、65 of 66。日志 `C:\Users\YOKI\sts1-engine-solver\logs\solver-20261128-195049.log`。 | ✅ 已复现 |
+| 根因 R1（主因，回放不通过的唯一原因） | 「补出来的结束回合步骤没有答案」+「空答案被当成成功」。`Solver.finishLine` 补 `Action.endTurn()`，答屏走 `Driver.resolveSelectionHeuristically()`，答案只进沙箱、不写回 Action（Solver.java:4177-4181）⇒ 该步 `choice`/`screenKinds` 皆空、标签是裸 `结束回合`（对比：搜索步骤经 `withChoice` 会带 `（选：X → 确定）`）；回放时 `segments(a.choice)` 为 0 段 ⇒ `expected=false`（Solver.java:2700-2701）但屏在等 ⇒ `answerOneScreen`；空答案进 `Driver.resolveSelection` 的 REWARD 分支 `chosen.isEmpty() \|\| answerCardReward(...)` 直接返回 true，不点跳过、不关屏（Driver.java:3115-3122）⇒ `checkChainFinished`（Solver.java:2790-2798）抛 `chain-unfinished`，`describeChoice` 对空 choice 打 `?`（Solver.java:2856-2858）⇒ `Solver.java:5434` 打 `not offered as a win`。 | ✅ 已定案 |
+| 根因 R2（解释「计划比实机长」） | 沙箱在一步结束时没把队列结清：暴风雨的 52 个闪电球 evoke 仍在 `GameActionManager`，`Driver.combatOver()` 因 `gam.actions` 非空返回 false（Driver.java:1564-1612）⇒ 搜索认为战斗继续，继续排 3 个结束回合；实机当步结算完即击杀并换场。与双 BOSS 无关，单 BOSS 也会发生。 | ✅ 已修（`stepSettle`） |
+| 根因 R3（设计缺口，本局未直接触发） | A20 三层双 BOSS 未分段：终局判据只有 `Driver.combatOver()`（Solver.java:3390-3419、4162-4196）；首只死后第二只上场会让它回到 false，搜索把第二只当同一场继续算。 | ✅ 已修（`BossSplit`） |
+| 已撤回的假设 | 「战后奖励屏泄漏」不成立：屏是 Nilry's Codex 每回合结束三选一（搜索期间每 5s 1,380/1,481/1,396 次 reward picks，共 7 万+），战后奖励 `PostCombatLoot.settle` 全程只跑一次（19:42:47，loot=431ms）；`Driver.isCombatCardReward()` 注释明确把战后奖励排除（Driver.java:3730-3740）；`CardRewardScreen.codexOpen()` 自己 `skipButton.show()`（javap `com_megacrit_cardcrawl_screens_CardRewardScreen.txt:2852-2854`），不依赖 `skippable`（该字段构造器默认 false，codex 流程从不设）。 | ✅ 已撤回 |
+| 修法 P0（只读观测，先做） | 临时日志：BOSS 房每次战斗状态翻转打 `room 类 / monsters 组 id 集合 / bossList.size / bossCount / ascension / actNum / combatOver / 队列深度`；每步结束时打一行队列深度。确认两件事：①首只死与第二只上场是否同一 tick；②一步结束队列是否真的非零。未做：判据改用 `AbstractDungeon.bossCount` 增量 + 本段组快照，不再依赖换组时序（用户已批准直接改）。 | — |
+| 修法 P1（Driver.java:3115-3122） | 空答案不再静默成功：先判屏是否真允许「不选」——REWARD 看 skip 按钮是否显示、HAND 看 `canPickZero`、GRID 看 `anyNumber \|\| isJustForConfirming`。允许 ⇒ 走与玩家点击同一条路径（`skipButton.hb.clicked` 让按钮自己的 update 执行 / 既有的 fill+close），再校验 `selectionKind()==NONE`；不允许或校验不过 ⇒ `refused("not-offered", …)` 返回 false。**目的**：让「没答案」在引擎里是失败而不是成功。**原来**：空选择直接 true、屏不关。**改后**：Codex 的「跳过」第一次成为真实可执行的分支。**实战**：第 70 步 `结束回合` 遇到虚无法典 → 旧：回放答空、屏不关、70 步线作废；新：计划记「跳过」且屏真的关，或该线在搜索阶段被判「屏链没走完」丢弃。 | ✅ 已实现：`Driver.skipCombatCardReward()`（codex 反射点跳过按钮，失败回落 `closeCurrentScreen+skippedCards+reset` 并校验屏已关；discovery/chooseOne 没有跳过 ⇒ `refused("not-offered")`） |
+| 修法 P2（Solver.java:4173-4184） | 补步骤必须记录答案：`resolveSelectionHeuristically` 改为返回「答了什么」（卡 id/显示名/uuid/屏 kind），再 `action.withChoice(...)`；答不了屏就不补这一步、`LINE_FINISHED=false`、日志写明「这条线没打到战斗结束」。**目的**：`a.choice` 有内容，回放可还原；尾部步骤与搜索步骤在面板上同形。**原来**：答案只活在沙箱。 | ✅ 已实现：`Driver.heuristicPicks()` 拆出选牌、`Solver.recordAnswers()` 用 `withChoice(ids,names,uuids,prints,kinds)` 写回；答不了则不补该步并 `LINE_FINISHED=false` |
+| 修法 P3（Solver.java:2700-2727） | 回放诊断分型：无答案且屏在等 ⇒ `no-answer-for-screen`，点名步骤、屏 kind、屏上候选；不再借 `chain-unfinished` 的 `(?)` 文案。**目的**：区分「计划漏记答案」与「引擎多开一个屏」。 | ✅ 已实现：`Solver.answerForReplay` 抛 `ReplayException("no-answer-for-screen", …)` |
+| 修法 P4a（Driver 每步收尾） | 一步结束把 `GameActionManager` 泵到队列空或到上限；命中上限打 `step settle hit cap` 并把该步标成「未结算」，不假装继续也不假装结束。修 R2。风险：每步多几次 update，需实测吞吐（现状约 436 条/s）。 | ✅ 已实现：`Driver.settleQueueForFinish(4000)`，只在 `finishLine` 补线前调用（不是每个搜索节点，节点吞吐不受影响） |
+| 修法 P4b（Solver/Gameplay） | 双 BOSS 分段：`ascension>=20 && actNum==3 && room instanceof MonsterRoomBoss`，且（A）本组 `MonsterGroup.areMonstersBasicallyDead()` 为真，或（B）组 id 集合从本段起始 G1 变为 G2 且 G1 全部 dead；成立则本段收尾（不补回合、不展开第二只），Gameplay 在实机同一判据下停 autopilot 并打一行 `boss split: …`，等世界切换/换组后由新搜索接管。**多怪首领安全性**：判据是整组（javap `MonsterGroup.txt:164-190`，任何一只不是 isDying/isEscaping 就 false）⇒ 多努&德卡死一只不会误判；觉醒者半血转阶段不置 isDying（javap `AwakenedOne.txt:890-1070`，只置 halfDead+清队列+Shout）⇒ 也不会误判。**真实边界**：若换组发生在同一 tick，分支 A 观察不到，靠分支 B（记住 G1）。 | ✅ 已实现：新增 `search/BossSplit.java`；挂点 `Solver.monstersDead/candidates/finishLine`、`Solver.solve/solvePortfolio`（`noteSearchStart`）、`Gameplay` 战斗翻转（`noteFightStart`）、`detectWorldSwitch`（`reset`）、`maybeAutopilot`（停自动出牌） |
+| 修法 P5 | settings.txt 新增 `bossSplit`（默认 on）、`stepSettle`（默认 on），一键回滚，不必重编译。 | ✅ 已实现：`Limits.bossSplit()` / `Limits.stepSettle()` |
+| 代价 | P1/P2 是常数级判断；P4a 每步多几次 `gam.update()`（吞吐要实测，回滚键 `stepSettle=off`）；P4b 让搜索提前剪枝，节点数与耗时下降（本局 56,626 节点里有一部分就是首只死后继续算的白跑）；无新增常驻内存。 | — |
+| 风险 | P1 若跳过路径点不动屏 ⇒ 该线被判失败（这是有意的，不静默）；P2 若拿不到答案 ⇒ 线变短并如实标「没打到结束」；P4b 误判 ⇒ 普通战斗提前收尾（条件锁死 A20/第三层/BOSS 房 + 整组已死，回滚 `bossSplit=off`）。 | — |
+| 对 mod 的实际影响 | 面板：尾部步骤会带 `（选：…）`/`（跳过）`；自动出牌：怪物死后还有屏时不再卡住、Codex 能真跳过；搜索结果：被空答案作废的胜线会回来，`no-live-branches` 白跑减少；其它 mod：不读 `bossList`、不写实机静态量，无交互变化。 | — |
+| 验收（用户自测，不跑门禁） | ①再打时间老头：日志不再出现 `(?) a REWARD screen is still waiting`，也不再因空答案丢掉整条深度线；②道中 3 怪、多努&德卡照旧算到战斗结束；③A20 三层双 BOSS：首只死时面板收尾、第二只由新搜索接管。 | ⏳ 待用户实机（jar 已构建，安装时游戏正在运行被拒，需关游戏后 `tools\install.ps1`） |
+| 关联 | B208（回放依赖「答案数 == 沙盒屏数」，折叠会少一步）；B190/B191（空答案与点击脚本文案）；B211（世界切换清计划，本局尾部 3 步就是这样被兜住的）。 | ✅ |
+
+### B219 实现记录（2026-11-29，user m00552「改动」）
+
+| 文件 | 改动 | 说明 |
+|---|---|---|
+| `search/Limits.java` | 新增 `bossSplit()`（默认 true）、`stepSettle()`（默认 true） | settings.txt 一键回滚，不必重编译 |
+| `search/BossSplit.java`（新建） | `noteFightStart()` / `noteSearchStart()` / `reached()` / `reset()` / `describe()` | 只在 `ascension>=20 && actNum==3 && room instanceof MonsterRoomBoss` 生效；组身份用 `id#类名` 排序串（沙箱里是克隆，绝不比对象身份）；不用 `bossList`（未镜像，且沙箱跑 onPlayerEntry 会改实机） |
+| `drive/Driver.java` | `resolveSelection` REWARD 分支：空答案 → `skipCombatCardReward()`；新增 `skipCombatCardReward()`、`fieldOf/fieldValue` 反射助手 | codex 屏反射点 `skipButton`（`hb.clicked=true` + `update()`），点不动就 `closeCurrentScreen()+skippedCards()+reset()` 再校验 `selectionKind()==NONE`；discovery/chooseOne 无跳过 ⇒ `refused("not-offered")` 返回 false |
+| `drive/Driver.java` | `resolveSelectionHeuristically` 拆成 `heuristicPicks()` + `resolveSelection(picks)`；新增 `settleQueueForFinish(int)` | 前者让调用方能「答了还知道答了什么」；后者是正常 drain + B102 步进完成，只回答「队列结清没有」，结不清就如实返回 false |
+| `search/Solver.java` | `finishLine` 重写：每轮先判 `BossSplit.reached()` → `combatOver()` → 屏在等（不补回合）→ `settleQueueForFinish(4000)` → 再判一次 → 才 `Action.endTurn()`；`refused` 或答不了屏即停；`LINE_FINISHED` 只在真结束（终结或分裂）时为 true | 补出来的步骤经 `recordAnswers` 带答案，面板显示与搜索步骤同形 |
+| `search/Solver.java` | 新增 `recordAnswers(Action)`；`monstersDead()` 加 `\|\| BossSplit.reached()`；`candidates()` 分裂点返回空表；`solve/solvePortfolio` 开头 `BossSplit.noteSearchStart()`；`answerForReplay` 抛 `no-answer-for-screen` | `noteSearchStart` 只在组变了时重新快照 ⇒ 第二只 BOSS 的搜索是它自己的战斗，第一只的击杀仍然收尾 |
+| `Gameplay.java` | import `BossSplit`；战斗翻转 `noteFightStart()`；`detectWorldSwitch` 里 `reset()`（在 `if (!had) return` 之前，读档时即使没有计划也要清）；`maybeAutopilot` 在 `!fightActive` 之后 `if (BossSplit.reached()) stopAutopilot("双 BOSS：第一只已击杀，等第二只上场后点「计算」")` | 分裂点只停自动出牌，不清计划（路线留给面板显示），第二只上场后由玩家点计算 |
+| 构建 | `tools/build.ps1` → 149 源文件、572 条 entry、1,344,488 字节（含 B219 收尾守卫）、BUILD OK（2026-11-29） | 安装被拒：游戏正在运行锁住了 `D:\Steam\steamapps\common\SlayTheSpire\mods\sts1-engine-solver.jar`，关游戏后跑 `tools\install.ps1` |
+
+**代价（实测口径）**：P1/P3 是常数级判断；P2 只在补线时跑（≤8 步 × ≤`Limits.screens()` 屏）；P4a 的 drain 只在 `finishLine` 里、每个搜索外层调用一次，不进节点循环，节点吞吐不变；P4b 让 A20 双 BOSS 的搜索提前剪枝（本局 56,626 节点里首只死后那部分不再算），节点数与耗时下降；无新增常驻内存（BossSplit 只有两个字段 + 一个字符串）。**风险**：P1 跳过路径点不动屏 ⇒ 该线判失败（有意，不静默）；P2 答不了屏 ⇒ 线变短且标「没打到结束」；P4b 误判 ⇒ 普通战斗提前收尾，但条件锁死三层 BOSS 房 + A20 + 整组已死/换组/bossCount 增量，回滚 `bossSplit=off`；读档时 `reset()` 保证不会带着旧快照进新世界。**对 mod 的实际影响**：面板尾部步骤出现 `（选：…）`/`（跳过）`；自动出牌在双 BOSS 首只死后主动停手（提示语进 status）；Codex 能真跳过；不读 `bossList`、不写实机静态量，与其它 mod 无交互变化。
+
+

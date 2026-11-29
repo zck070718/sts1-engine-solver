@@ -23,6 +23,7 @@ import sts1solver.mirror.World;
 import sts1solver.modsupport.ContentOrigin;
 import sts1solver.reflect.Reflect;
 import sts1solver.search.Action;
+import sts1solver.search.BossSplit;
 import sts1solver.search.EscapePolicy;
 import sts1solver.search.GrowthCredit;
 import sts1solver.search.PlanCache;
@@ -1464,6 +1465,10 @@ public final class Gameplay {
                     if (here != null) {
                         roomSeen = here;
                     }
+                    // B219 (user m00005): remember which monsters this fight started with, so the
+                    // first of the two A20 act-3 bosses can be recognised as dead. Only an A20 act-3
+                    // boss room arms it; everywhere else the call is a no-op.
+                    BossSplit.noteFightStart();
                     if (sameFight) {
                         Log.info("combat re-detected in the same room: the route stays ("
                                 + (plan == null ? "no plan" : step + "/" + plan.plan.size() + " steps, status " + status) + ")");
@@ -1672,6 +1677,14 @@ public final class Gameplay {
             Hud.set(Gameplay.lines());
             return;
         }
+        // B219 (user m00005): the first of the two A20 act-3 bosses is down. The room has not ended
+        // -- it is loading the second boss -- so the plan stops here instead of groping for a turn
+        // that belongs to a fight nobody has looked at yet. The player presses 计算 on the second
+        // boss and gets a plan of its own, exactly like every other fight.
+        if (BossSplit.reached()) {
+            Gameplay.stopAutopilot("\u53cc BOSS\uff1a\u7b2c\u4e00\u53ea\u5df2\u51fb\u6740\uff0c\u7b49\u7b2c\u4e8c\u53ea\u4e0a\u573a\u540e\u70b9\u300c\u8ba1\u7b97\u300d");
+            return;
+        }
         // Idle frames while the engine resolves an action are NOT failures. Counting them as such
         // stopped autopilot with "engine busy 31 times" and refreshed the panel every frame, which
         // is its own stutter.
@@ -1873,6 +1886,10 @@ public final class Gameplay {
         worldPlayer = p;
         worldNode = n;
         worldMode = m;
+        // B219 (user m00005): a rebuilt world is a different fight (or the same fight reloaded), so
+        // the old boss snapshot means nothing. Reset even when the solver held no state: a load
+        // during a boss fight would otherwise leave a stale "the first boss is dead" behind.
+        BossSplit.reset();
         if (!had) {
             return;
         }

@@ -670,6 +670,10 @@ public final class Solver {
     public static Result solve(World world, int n, int n2, long l) {
         Solver.resetGuards();
         Solver.logLimits();
+        // B219 (user m00005): a search that starts on the second of the two A20 act-3 bosses takes
+        // the second boss as ITS fight (a new snapshot); a search that starts while the first is
+        // still alive keeps the fight's snapshot, so the first kill still ends the line.
+        BossSplit.noteSearchStart();
         try {
             Result result = Solver.solveInternal(world, n, n2, l, 0);
             return result;
@@ -687,6 +691,7 @@ public final class Solver {
         // survived the previous search and the next one gave up on its parked work in the first layer.
         Solver.resetGuards();
         Solver.logLimits();
+        BossSplit.noteSearchStart();
         try {
             Result result = Solver.solvePortfolioInternal(world, l);
             return result;
@@ -2713,6 +2718,17 @@ public final class Solver {
                             + a.choice + ") but none opened (" + Driver.selectionState() + ")");
                 }
             }
+            // B219 (user m00005): this step recorded no answer of any kind (no choice, no
+            // screenKinds) and yet a screen is waiting. That is not "an answer was not offered" --
+            // it means the step never had an answer to begin with, which is what the appended
+            // 结束回合 of 2026-11-28 looked like. Say so, instead of walking the empty answer into
+            // answerOneScreen and reporting a generic "chain-unfinished".
+            if (!expected && Driver.isAwaitingSelection()) {
+                throw new ReplayException("no-answer-for-screen",
+                        "the line cannot be replayed: this step recorded no answer (no choice, no"
+                        + " screenKinds) but a " + Driver.selectionKind() + " screen is waiting ("
+                        + Driver.selectionState() + ")");
+            }
             Solver.checkScreenKind(Solver.at(Solver.segments(a.screenKinds), 0), a, 1);
             // B205: the entry point that already knows the screen's recorded states compares them
             // with the live screen's, so "same cards, other order" is answered by state instead of
@@ -3392,7 +3408,10 @@ public final class Solver {
         // room.endBattle() clears the action queue and (through onVictory) heals -- that made
         // Driver.combatOver() true while getCurrRoom().smoked says the player ran away, and the
         // search booked the smoke bomb line as a WIN with rewards.
-        return Driver.combatOver() && !Solver.roomEscaped();
+        // B219 (user m00005): the first of the two A20 act-3 bosses dying is not "the fight
+        // continues" -- the room simply loads the second one, so combatOver() goes back to false.
+        // Only an A20 act-3 boss room can answer true here; every other fight is unchanged.
+        return (Driver.combatOver() || BossSplit.reached()) && !Solver.roomEscaped();
     }
 
     private static List<Action> candidates(World world) {
@@ -3401,6 +3420,12 @@ public final class Solver {
             // B125 (m03996 #2): a decided fight has no decisions; Legal.actions() answers empty
             // for it, and the search must treat that as TERMINAL instead of inventing a step.
             if (Driver.combatOver()) {
+                return new ArrayList<Action>();
+            }
+            // B219 (user m00005): the first act-3 boss is down and the second has not been taken as
+            // its own fight yet: this line ends here. Without this the search walked straight into
+            // the second boss and produced a plan three steps longer than the live fight.
+            if (BossSplit.reached()) {
                 return new ArrayList<Action>();
             }
             // B162 (user m16041): a screen that is already waiting is the decision. Answering it is a
@@ -4167,21 +4192,70 @@ public final class Solver {
         }
         Driver.begin();
         boolean installed = false;
+        boolean finished = false;
         try {
             w.install();
             installed = true;
             for (int i = 0; i < maxExtra; i++) {
+                // B219 (user m00005): three ways this line is already over, checked BEFORE a step is
+                // appended. The old loop only asked "is the fight over?", and that question is false
+                // in all three: the second act-3 boss is loaded into the same room, the killing blow
+                // is still inside the action queue, or a screen is waiting. Each of those used to
+                // earn the plan an extra 结束回合 that the live game never needed.
+                if (BossSplit.reached()) {
+                    finished = true;
+                    break;
+                }
                 if (Driver.combatOver()) {
+                    finished = true;
+                    break;
+                }
+                if (Driver.selectionKind() != Driver.SelectionKind.NONE) {
+                    Log.info("B219: the line ends on an unanswered " + Driver.selectionKind()
+                            + " screen; no turn is appended (" + Driver.selectionState() + ")");
+                    break;
+                }
+                if (Limits.stepSettle() && !Driver.settleQueueForFinish(4000)) {
+                    break;
+                }
+                if (BossSplit.reached()) {
+                    finished = true;
+                    break;
+                }
+                if (Driver.combatOver()) {
+                    finished = true;
+                    break;
+                }
+                if (Driver.selectionKind() != Driver.SelectionKind.NONE) {
+                    // The settle above can open a pick (an end-of-turn card, a Codex). That is a
+                    // decision, not a turn to append: stop and let the line end where it is.
+                    Log.info("B219: the settle opened a " + Driver.selectionKind()
+                            + " screen; the line is not extended past it (" + Driver.selectionState() + ")");
                     break;
                 }
                 Action action = Action.endTurn();
-                Legal.applyOrRefuse(action);
-                if (Driver.selectionKind() != Driver.SelectionKind.NONE) {
-                    Driver.resolveSelectionHeuristically();
+                Driver.Drain drained = Legal.applyOrRefuse(action);
+                if (drained != null && drained.refused) {
+                    Log.info("B219: the end turn appended to the line was refused; the line ends at "
+                            + out.size() + " steps");
+                    break;
                 }
-                out.add(action);
+                // B219 (user m00005): the screens this step answered are part of the step. The old
+                // code answered them heuristically and threw the answer away, so the plan carried a
+                // bare 结束回合 and the replay met a screen with no answer for it.
+                Action answered = Solver.recordAnswers(action);
+                if (answered == null) {
+                    Log.info("B219: the end turn appended to the line could not answer the screen it"
+                            + " opened; the line ends at " + out.size() + " steps");
+                    break;
+                }
+                out.add(answered);
             }
-            LINE_FINISHED.set(Driver.combatOver());
+            if (!finished) {
+                // The loop can also stop because the cap was reached: that is not "the fight ended".
+                finished = BossSplit.reached() || Driver.combatOver();
+            }
+            LINE_FINISHED.set(finished);
         } catch (Throwable t) {
             Log.warn("B44: cannot finish the line after " + out.size() + " actions: " + t);
         } finally {
@@ -4193,6 +4267,77 @@ public final class Solver {
             Driver.end();
         }
         return out;
+    }
+
+    /**
+     * B219 (user m00005): answer the screens a just-applied step opened, and write the answers INTO
+     * the step, so the plan can be replayed.
+     *
+     * <p>The search's own steps get this for free: {@code Legal.selectionActions} turns a waiting
+     * screen into a step of its own, with its answer. The steps {@link #finishLine} appends are raw
+     * {@code Action.endTurn()} objects, and the screens they opened used to be answered by
+     * {@code Driver.resolveSelectionHeuristically()} -- the sandbox saw a correct answer, the plan
+     * saw nothing. That is why the plan's last step read "结束回合" with no answer and the replay
+     * stopped at "a REWARD screen is still waiting and the plan has none for it".
+     *
+     * @return the step with its answers attached, or null when a screen could not be answered (the
+     *         caller must then not extend the line: an unanswered screen is not a finished fight)
+     */
+    private static Action recordAnswers(Action action) {
+        if (action.isSelection()) {
+            return action;
+        }
+        int screens = 0;
+        int maxScreens = 1;
+        try {
+            maxScreens = Math.max(1, Limits.screens());
+        } catch (Throwable ignored) {
+            // one is the safe default
+        }
+        String ids = "";
+        String names = "";
+        String uuids = "";
+        String prints = "";
+        String kinds = "";
+        while (Driver.selectionKind() != Driver.SelectionKind.NONE && screens < maxScreens) {
+            Driver.SelectionKind kind = Driver.selectionKind();
+            java.util.List<AbstractCard> picks = Driver.heuristicPicks();
+            if (picks == null) {
+                break;
+            }
+            if (!Driver.resolveSelection(picks)) {
+                Log.info("B219: the " + kind + " screen opened by an appended step could not be"
+                        + " answered; the step is not recorded (" + Driver.selectionState() + ")");
+                return null;
+            }
+            String oneIds = Driver.namesOf(picks);
+            String oneNames = Driver.displayNamesOf(picks);
+            String oneUuids = Driver.uuidsOf(picks);
+            String onePrints = Driver.printsOf(picks);
+            if (screens == 0) {
+                ids = oneIds;
+                names = oneNames;
+                uuids = oneUuids;
+                prints = onePrints;
+                kinds = kind.name();
+            } else {
+                ids = ids + "|" + oneIds;
+                names = names + "|" + oneNames;
+                uuids = uuids + "|" + oneUuids;
+                prints = prints + "|" + onePrints;
+                kinds = kinds + "|" + kind.name();
+            }
+            ++screens;
+            // A chain of screens opens the next one a few frames later; wait for it instead of
+            // deciding "no more screens" on the frame the previous one closed.
+            if (!Driver.pumpUntilSelection(8)) {
+                break;
+            }
+        }
+        if (screens == 0) {
+            return action;
+        }
+        return action.withChoice(ids, names, uuids, prints, kinds);
     }
 
     private static World stateAfter(World root, java.util.List<Action> path) {
