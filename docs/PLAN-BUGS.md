@@ -5633,7 +5633,7 @@ src/main/java/sts1solver/drive/Driver.java：
 | 验收 | 用户自测：点 MTS 的 Play 能进主菜单（不再出现 `PatchingException`）；进战斗后看 `sandbox image: reused` 增长、`distinct` 停在两三百。 | ⏳ |
 | 关联 | B217（本 bug 的引入者：1.0.17 新增 `SandboxImage`，是唯一使用 `__result` 的新代码）；B214/B216 无关。 | ✅ |
 
-## B219 A20 三层双 BOSS / Nilry's Codex：回放线被判不可回放（user m00005/m00410/m00421，2026-11-28 定案，2026-11-29 **已实现，待用户实机验收**）
+## B219 A20 三层双 BOSS / Nilry's Codex：回放线被判不可回放（user m00005/m00410/m00421，2026-11-28 定案，2026-11-29 **已实现并发布 1.0.19，待用户实机验收**）
 
 | 项 | 内容 | 状态 |
 |---|---|---|

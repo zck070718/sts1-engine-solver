@@ -3237,9 +3237,11 @@ user m00005「查看最新日志，分析内存占用过大的原因」→ m0043
 | 风险 | P1 跳过点不动屏 ⇒ 该线判失败（有意，不静默）；P2 答不了屏 ⇒ 线变短并标「没打到结束」；P4b 误判 ⇒ 普通战斗提前收尾，但条件锁死 A20/三层/BOSS 房 + 整组已死或换组或 bossCount 增量，回滚 `bossSplit=off` | ✅ |
 | 对 mod 的实际影响 | 面板尾部步骤出现 `（选：…）`/`（跳过）`；自动出牌在双 BOSS 首只死后主动停手并给提示；Codex 能真跳过；不读 `bossList`、不写实机静态量，与其它 mod 无交互变化 | ✅ |
 | 构建 | `tools/build.ps1`：149 源文件、572 entries、**1,344,488 B**、BUILD OK；`resources/ModTheSpire.json` 1.0.18 → **1.0.19** | ✅ |
-| 安装 | `tools/install.ps1` 被拒：`D:\Steam\steamapps\common\SlayTheSpire\mods\sts1-engine-solver.jar is locked by a running game`（只读探测，未替换任何文件）⇒ 需关游戏与 MTS 启动器后重跑 | ⏳ |
-| 未做 | P0 临时只读日志（用户已批准直接改，判据改用 bossCount/组快照，不再依赖换组时序）；未跑门禁（用户自测，m00732/m00300）；未发布工坊（等实机验收） | — |
+| 安装 | 2026-11-29 13:06 `tools/install.ps1` INSTALL OK：`D:\Steam\steamapps\common\SlayTheSpire\mods\sts1-engine-solver.jar`，sha256 `9B09B9FE2C214E07A2899BB1CB2C752E9BF8D09EDA717588E69E29789E8662A9`（第一次被运行中的游戏锁文件拒绝，关游戏后重跑通过） | ✅ |
+| 推送 | Git 提交 `f4bb830`（9 files，+696/−11），`tools/push-github.ps1` 打印 `PUSH OK`，`git log origin/master` = f4bb830 | ✅ |
+| 发布 | 2026-11-29 13:13 工坊 `mod-uploader.jar upload` → `Successfully updated workshop item!`（条目 3839053516；暂存 `D:\mods-workshop\sts1-engine-solver`：`content\sts1-engine-solver.jar` 1,344,488 B 同 sha，`config.json` GBK/936 无 BOM 5,312 B，description 版本行改 1.0.19 + changeNote，备份 `config.json.bak-20261129`）；`docs/WORKSHOP-DESCRIPTION.md` 当前版本行与 1.0.19 bullet | ✅ |
+| 未做 | P0 临时只读日志（用户已批准直接改，判据改用 bossCount/组快照，不再依赖换组时序）；未跑门禁（用户自测，m00732/m00300）；已发布工坊 1.0.19（等实机验收） | — |
 | 验收 | 用户自测：①再打时间老头，日志不再出现 `(?)` + `REWARD screen is still waiting`，深度线不再因空答案作废；②道中 3 怪、多努&德卡照旧算到战斗结束；③A20 三层双 BOSS：首只死时面板收尾，第二只点计算后独立求解 | ⏳ |
 
-文档：`docs/PLAN-BUGS.md` 的 `## B219` 已加「实现记录」表；`docs/PLAN.md` 板块表 B219 行状态改为「已实现，待用户实机验收」。
+文档：`docs/PLAN-BUGS.md` 的 `## B219` 已加「实现记录」表；`docs/PLAN.md` 板块表 B219 行状态改为「已发布 1.0.19，待用户实机验收」。
 
