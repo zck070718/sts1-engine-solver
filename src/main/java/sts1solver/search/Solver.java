@@ -4628,6 +4628,11 @@ public final class Solver {
         /** m00448: the snapshot was taken for this pause already (finish(false) runs once). */
         private boolean snapshotTaken;
         private Result result;
+        /**
+         * B230 (user m01999): the best line found per EXACT potion count, index = bottles drunk.
+         * Allocated lazily by {@link #exact()}; each slot holds a node of this tree (no copy).
+         */
+        private Node[] bestExact;
         private final Set<String> seen = new HashSet<String>();
         /**
          * m00448 (user m00448 #2): potion ids this line MUST drink (per-slot FORCE). Read once here,
@@ -5353,6 +5358,9 @@ public final class Solver {
                         this.provenOptimal = true;
                     }
                 }
+                // B230 (user m01999): keep the best line per exact potion count as well, so a tier can
+                // report "exactly N bottles" while the global best is still the cheapest line.
+                this.noteExact(node3, forcedOk, n3);
                 String layerKey = choice.positionKey == null ? choice.digest : choice.positionKey;
                 if ((node2 = this.next.get(layerKey)) != null && n3 <= node2.score) {
                     if (!layerKey.equals(choice.digest)) {
@@ -5668,11 +5676,51 @@ public final class Solver {
             if (!complete && this.snapshotTaken) {
                 return;
             }
+            this.result = this.buildResult(this.best, true);
+            if (complete) {
+                this.finished = true;
+            } else {
+                // m00448: the snapshot is a display answer, not the end of the job. QuickSession /
+                // Gameplay park this object and resume() clears the flag.
+                this.paused = true;
+                this.pausedAt = System.currentTimeMillis();
+                this.snapshotTaken = true;
+                this.result.pausedSnapshot = true;
+                Log.info("paused (m00448): reason=" + this.reason + " layer=" + this.layer
+                        + " nodes=" + this.nodes + " frontier=" + this.frontier.size()
+                        + " steps=" + this.result.plan.size()
+                        + " lineFinished=" + this.result.lineFinished);
+            }
+        }
+
+        /**
+         * B230 (user m01999): build the answer for ONE node of the tree without ending the job.
+         *
+         * <p>This used to be the body of {@link #finish(boolean)}, so it could only ever describe
+         * {@link #best} and it had the side effect of setting finished/paused/snapshotTaken. A potion
+         * tier has to hand out its own exact-N-potion line WHILE the ladder keeps running, and a pause
+         * has to hand out the tree's current best without consuming the single snapshot slot. Both
+         * need exactly this construction and none of the state change, hence the split.
+         *
+         * @param node         the line to describe (usually {@link #best}, or a {@link #bestExact} entry)
+         * @param allowDeepest only the global best may be replaced by the longest losing line; a
+         *                     per-potion-count answer must stay the line that was actually found
+         */
+        private Result buildResult(Node node, boolean allowDeepest) {
+            return buildResult(node, allowDeepest, true);
+        }
+
+        /**
+         * B230: extendLine=false builds the answer for EXACTLY the node's own line. The losing-line
+         * extension below searches up to 8 more actions and can therefore drink another potion; an
+         * answer that is supposed to carry "exactly N potions" must not be reshaped that way.
+         */
+        private Result buildResult(Node node, boolean allowDeepest, boolean extendLine) {
             boolean bl = false;
-            List<Action> list = this.best.path;
-            int n = Math.max(0, this.best.hpLoss);
-            if (!this.best.win && !"win".equals(this.reason) && this.deepestPath != null
-                    && this.deepestPath.size() > this.best.path.size()) {
+            List<Action> list = node.path;
+            int n = Math.max(0, node.hpLoss);
+            if (allowDeepest && !node.win && !"win".equals(this.reason) && this.deepestPath != null
+                    && this.deepestPath.size() > node.path.size()) {
                 List<Step> list2;
                 int n3 = Math.max(0, this.startHp - this.deepest.hp);
                 // B43: same rule as the blocking path -- a losing search reports its longest line.
@@ -5683,14 +5731,14 @@ public final class Solver {
                     bl = true;
                 } else {
                     Log.info("route: the deepest line was not usable (steps=" + this.deepestPath.size()
-                            + " hpLoss=" + n3 + " bestSteps=" + this.best.path.size()
+                            + " hpLoss=" + n3 + " bestSteps=" + node.path.size()
                             + " replayed=" + (list2 == null ? -1 : list2.size()) + ")");
                 }
             }
             // B44: a losing line has to reach the end of the battle here too (m13104). Without this
             // the sliced path (计算 on a boss) handed back a line that stopped mid-fight.
             boolean lineFinished = false;
-            if (!this.best.win && list != null && !list.isEmpty()) {
+            if (extendLine && !node.win && list != null && !list.isEmpty()) {
                 java.util.List<Action> longer = Solver.finishLine(this.root, list, 8);
                 if (longer != null && longer.size() > list.size()) {
                     list = longer;
@@ -5717,28 +5765,28 @@ public final class Solver {
             // answer (final fields, so they go through the constructor) and the whole job.
             int passNodes = Math.max(0, this.nodes - this.nodesAtRungStart);
             int passExpansions = Math.max(0, this.expansions - this.expansionsAtRungStart);
-            this.result = new Result(list4, this.best.win, n, this.best.turn, passNodes, passExpansions, System.currentTimeMillis() - this.startedAt, this.reason, this.layersRun, this.maxBranch, Legal.promptCards(), Solver.planEscaped(list4, this.bestEscaped), this.maxLayer, this.choiceBranches, this.splitStates, this.deepestActions, this.best.deathSaves, bl);
-            this.result.passNodes = passNodes;
-            this.result.passExpansions = passExpansions;
-            this.result.totalNodes = this.nodes;
-            this.result.totalExpansions = this.expansions;
-            this.result.passes = this.rung + 1;
-            this.result.startHp = this.startHp;
-            this.result.postHeal = this.best.win ? Math.max(0, this.best.postHeal) : 0;
-            this.result.loot = this.best.win ? this.best.loot : null;
+            Result r = new Result(list4, node.win, n, node.turn, passNodes, passExpansions, System.currentTimeMillis() - this.startedAt, this.reason, this.layersRun, this.maxBranch, Legal.promptCards(), Solver.planEscaped(list4, (node == this.best && this.bestEscaped)), this.maxLayer, this.choiceBranches, this.splitStates, this.deepestActions, node.deathSaves, bl);
+            r.passNodes = passNodes;
+            r.passExpansions = passExpansions;
+            r.totalNodes = this.nodes;
+            r.totalExpansions = this.expansions;
+            r.passes = this.rung + 1;
+            r.startHp = this.startHp;
+            r.postHeal = node.win ? Math.max(0, node.postHeal) : 0;
+            r.loot = node.win ? node.loot : null;
             // B173 (user m21300): carry the shared ruler onto the finished answer. The deepest-line
             // replacement (bl) has no heal/loot to credit, so its net is its raw loss.
-            this.result.netHpLoss = bl ? n : this.best.netHpLoss;
-            this.result.netHpValue = bl ? n : this.best.netHpValue;
-            this.result.planVerified = verified;
-            this.result.planFailedAt = failedAt;
-            this.result.planFailedOn = failedOn;
-            this.result.planRequested = list.size();
+            r.netHpLoss = bl ? n : node.netHpLoss;
+            r.netHpValue = bl ? n : node.netHpValue;
+            r.planVerified = verified;
+            r.planFailedAt = failedAt;
+            r.planFailedOn = failedOn;
+            r.planRequested = list.size();
             // m00448 (user m00448 #2): a line that never drinks a forced potion is not an answer.
             // Said out loud here; Gameplay turns it into "no solution under the current policy"
             // instead of quietly showing an ordinary line as if the policy had been obeyed.
-            this.result.forcedUnsatisfied = !PotionPolicy.satisfied(this.mustUse, list);
-            if (this.result.forcedUnsatisfied) {
+            r.forcedUnsatisfied = !PotionPolicy.satisfied(this.mustUse, list);
+            if (r.forcedUnsatisfied) {
                 Log.info("forced potions (m00448): the best line does not drink "
                         + this.mustUse + " -- reported as no solution under the current policy");
             }
@@ -5757,20 +5805,20 @@ public final class Solver {
                     Log.info(counterfactual);
                 }
             }
-            this.result.provenOptimal = this.best.win && this.provenOptimal;
-            this.result.frontierExhausted = this.frontierDead;
-            this.result.layersAfterFirstWin = this.layersAfterFirstWin;
-            this.result.lineFinished = lineFinished || this.best.win;
+            r.provenOptimal = node.win && node == this.best && this.provenOptimal;
+            r.frontierExhausted = this.frontierDead;
+            r.layersAfterFirstWin = this.layersAfterFirstWin;
+            r.lineFinished = lineFinished || node.win;
             // A3 may leave `next` null when it refills the frontier from a parked candidate.
             int left = (this.next == null ? 0 : this.next.size())
                     + Math.max(0, this.frontier.size() - this.nodeIndex);
-            this.result.frontierLeft = this.frontierDead ? 0 : left;
-            this.result.cutShort = !this.frontierDead;
-            this.result.deferred = this.deferred.size();
-            this.result.promoted = this.promoted;
-            this.result.promotedEarlier = this.promotedEarlier;
+            r.frontierLeft = this.frontierDead ? 0 : left;
+            r.cutShort = !this.frontierDead;
+            r.deferred = this.deferred.size();
+            r.promoted = this.promoted;
+            r.promotedEarlier = this.promotedEarlier;
             if (this.promoted == 0 && !this.deferred.isEmpty()) {
-                this.result.deferredWhy = this.promoteWhy;
+                r.deferredWhy = this.promoteWhy;
             }
             if (!this.deferred.isEmpty()) {
                 Log.info("A3 deferred: kept=" + this.deferred.size() + " promoted=" + this.promoted
@@ -5780,19 +5828,114 @@ public final class Solver {
                         + " samples=" + Solver.promotionCostSamples()
                         + " budgetLeftMs=" + Math.max(0L, this.budgetMs - (System.currentTimeMillis() - this.startedAt)));
             }
-            if (complete) {
-                this.finished = true;
-            } else {
-                // m00448: the snapshot is a display answer, not the end of the job. QuickSession /
-                // Gameplay park this object and resume() clears the flag.
-                this.paused = true;
-                this.pausedAt = System.currentTimeMillis();
-                this.snapshotTaken = true;
-                this.result.pausedSnapshot = true;
-                Log.info("paused (m00448): reason=" + this.reason + " layer=" + this.layer
-                        + " nodes=" + this.nodes + " frontier=" + this.frontier.size()
-                        + " steps=" + this.result.plan.size()
-                        + " lineFinished=" + this.result.lineFinished);
+            return r;
+        }
+
+        /**
+         * B230: the best complete line the tree holds right now, WITHOUT taking the pause snapshot.
+         *
+         * <p>Cold spot: called when a tier is skipped or when a paused job is asked for its answer.
+         * Runs one replay of the line plus the finishLine extension, i.e. milliseconds per call.
+         *
+         * @return null when the tree has no line yet (only the root node)
+         */
+        public Result liveSnapshot() {
+            if (this.result != null) {
+                return this.result;
+            }
+            if (this.best == null || this.best.path.isEmpty()) {
+                return null;
+            }
+            return this.buildResult(this.best, true);
+        }
+
+        /**
+         * B230 (user m01999 #2): the answer of THIS session for a line that drinks EXACTLY
+         * {@code used} potions, or null when no such line was found.
+         *
+         * <p>Strict by user decision (m01989): tier "2 bottles" must not be filled with a 1-bottle
+         * line, even when that line is cheaper. Callers merge it with
+         * {@code PotionTieredSession.mergeTier}, which enforces the same rule.
+         */
+        public Result resultForPotions(int used) {
+            Node node = bestForPotions(used);
+            if (node == null) {
+                return null;
+            }
+            if (node == this.best && this.result != null) {
+                return this.result;
+            }
+            // B230: the line must still carry exactly "used" potions after the display reshaping.
+            Result built = buildResult(node, false, true);
+            if (built != null && built.potionsUsed != used) {
+                Result plain = buildResult(node, false, false);
+                if (plain != null) {
+                    built = plain;
+                }
+            }
+            return built;
+        }
+
+        /** B230: the best line that drinks exactly {@code used} potions, or null. */
+        private Node bestForPotions(int used) {
+            if (used < 0) {
+                return null;
+            }
+            Node[] slots = this.bestExact;
+            if (slots == null || used >= slots.length) {
+                return null;
+            }
+            return slots[used];
+        }
+
+        /** B230: does this session hold a line that drinks exactly {@code used} potions? */
+        public boolean hasLineForPotions(int used) {
+            return bestForPotions(used) != null;
+        }
+
+        /** B230: would the exact-count line be a WIN? Cheap (no replay); false when there is none. */
+        public boolean lineWinForPotions(int used) {
+            Node node = bestForPotions(used);
+            return node != null && node.win;
+        }
+
+        /** B230: the exact-count line's net HP loss (the panel's ruler), cheap; 0 when there is none. */
+        public int lineNetForPotions(int used) {
+            Node node = bestForPotions(used);
+            return node == null ? 0 : node.netHpLoss;
+        }
+
+        /**
+         * B230: one slot per potion count. Allocated on first use, not in the constructor: the tier
+         * driver calls {@link #limitPotionUses(int)} right after construction, and an unbounded
+         * session (Integer.MAX_VALUE) would otherwise allocate two billion slots.
+         */
+        private Node[] exact() {
+            if (this.bestExact == null) {
+                int n = this.maxPotionUses == Integer.MAX_VALUE ? 32 : Math.max(0, this.maxPotionUses);
+                this.bestExact = new Node[Math.max(1, n + 1)];
+            }
+            return this.bestExact;
+        }
+
+        /**
+         * B230: keep the best line per exact potion count, using the SAME acceptance rule as the two
+         * {@link #best} updates above: a line that skips a forced potion never counts, a win beats a
+         * non-win, then the score decides. Holds the node itself (no path copy). A node with an empty
+         * path is the root and is not an answer, so it is never stored.
+         */
+        private void noteExact(Node node3, boolean forcedOk, int score) {
+            if (!forcedOk || node3 == null || node3.path.isEmpty() || node3.potionsUsed < 0) {
+                return;
+            }
+            Node[] slots = exact();
+            int used = node3.potionsUsed;
+            if (used >= slots.length) {
+                return;
+            }
+            Node have = slots[used];
+            if (have == null || (node3.win && !have.win) || (node3.win == have.win && score > have.score)) {
+                slots[used] = node3;
             }
         }
     }
@@ -5968,6 +6111,41 @@ public final class Solver {
 
         public Solver.Result tierResult(int i) {
             return this.current == null ? null : this.current.tierResult(i);
+        }
+
+        /** B230: the merged (cheap) tier answer; see PotionTieredSession.tierMergedResult. */
+        public Solver.Result tierMergedResult(int i) {
+            return this.current == null ? null : this.current.tierMergedResult(i);
+        }
+
+        /** B230: did the ladder stop before tier i (an earlier tier already won for free)? */
+        public boolean tierNotRun(int i) {
+            return this.current != null && this.current.tierNotRun(i);
+        }
+
+        /** B230: is tier i the paused tier? */
+        public boolean tierPaused(int i) {
+            return this.current != null && this.current.tierPaused(i);
+        }
+
+        /** B230: nodes the tier spent; see PotionTieredSession.tierExplored. */
+        public int tierExplored(int i) {
+            return this.current == null ? 0 : this.current.tierExplored(i);
+        }
+
+        /** B230: the running tier holds a line with exactly its potion count. */
+        public boolean tierHasExact(int i) {
+            return this.current != null && this.current.tierHasExact(i);
+        }
+
+        /** B230: that exact-count line is a win. */
+        public boolean tierExactWin(int i) {
+            return this.current != null && this.current.tierExactWin(i);
+        }
+
+        /** B230: that exact-count line's net HP loss. */
+        public int tierExactNet(int i) {
+            return this.current == null ? 0 : this.current.tierExactNet(i);
         }
 
         public boolean tierConverged(int i) {

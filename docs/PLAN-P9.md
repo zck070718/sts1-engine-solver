@@ -362,3 +362,13 @@
 **实战例子**（三档）：第 1 档算 2 分钟有最优 → 点「计算」暂停 → 树进 `parked`，状态「已停止（保留现场）」→ 点「跳过」→ 状态「已跳到药水档 2/3（1 瓶）（仍暂停 · 点「计算」继续）」，第 1 档结果不变 → 再点「跳过」→ 第 3 档 → 点「计算」从第 3 档继续，不重开、不清表。
 
 **回滚**：恢复 `Gameplay.skipTier()` 的 `releaseParked` 分支、删除三个 `skipTierHolding` 与 `hold` 参数即可（搜索层无持久状态变更）。
+
+
+## 16. B230：按瓶数留档 + 每档快照 + 如实文案（user m01910 / m01971 / m01989 / m01999，2026-11-30）
+
+- **目的**：只要某一档算过（算完或算到一半），「切换」过去都必须有那一段时间的最优解；恰好 N 瓶的线没有就如实说没有，不许拿低档线顶替，也不许把「没有恰好 N 瓶」写成「无结果（已跳过，未计算）」。
+- **原来怎样**：`Session` 只有全局 best ⇒ `mergeTier` 的精确瓶数规则把每档的答案全拒收（`converged=true / result=null`）；`result()` 只在 finish 时存在 ⇒ 运行中/跳过的档没有快照；`startQuickSolve` 无条件清视图表，只有缓存命中才恢复。
+- **改后怎样**：`bestExact[]` 按瓶数留最优节点；`buildResult(node,...)` 可对任意节点生成答案；`liveSnapshot()` 给暂停/跳过用；每档 `tierExplored` 记节点数；`showTierView` 六态文案（正在算／已暂停／前档证优未算／算过没找到／跳过没算过／还没开始）。
+- **实战例子**：第 1 档（0 瓶）算到一半 → 切换显示「第1档（0 瓶）：…（第1档 · 未算完，当时最优：恰好 0 瓶）」；第 2 档算完但最优线只用 0 瓶 → 显示「算过 N 节点，没找到恰好 1 瓶的线」，不再显示第 1 档的线。
+- **回滚**：撤销 `bestExact/bestForPotions/resultForPotions/liveSnapshot/buildResult(node,...)`、`tierExplored`/`tierMergedResult`、`Gameplay` 的 TierView 新字段与 `showTierView` 六态文案即可回到 1.0.24 行为；无持久化格式变化（PlanCache 序列化不受影响）。
+- **边界**：proven 短路仍在（档 0 零掉血证优 ⇒ 后档不跑，文案写明原因）；`bestExact` 只记「搜索实际展开过的节点」，被 beam 剪掉的线本就不存在。

@@ -3383,3 +3383,11 @@ user m00005「查看最新日志，分析内存占用过大的原因」→ m0043
 - 本机 `mods` 替换被拒：游戏正在运行（java pid 21352），`tools\install.ps1 -SkipBuild` 输出 `REFUSING ... locked by a running game`；关掉游戏与 ModTheSpire 后重跑该脚本即可。
 - 工坊（3839053516）：`content\sts1-engine-solver.jar` 换 1,369,404 B；`config.json`（GBK/936、5,834 B、备份 `config.json.bak-20261130-2135`）更新「药水档位可跳过」条目、版本行 1.0.24、`changeNote` 1.0.24。上传输出 `Successfully updated workshop item!`。
 - GitHub：本次提交跟随推送。
+
+
+## 2026-11-30 修复 B230（档位按瓶数留档 / 每档快照 / 如实文案）并发布 1.0.25
+
+- 根因：`Solver.Session` 只有全局 best ⇒ `mergeTier` 的「恰好 N 瓶」规则把每档答案全拒收；`result()` 只在 finish 存在 ⇒ 运行中/被跳过的档没有快照；`startQuickSolve` 无条件清视图表，仅缓存命中才恢复（B227 覆盖面比我上一轮说的窄，已在 PLAN-BUGS B230 纠正）。
+- 改动：`search/Solver.java`（`buildResult(Node,boolean,boolean)`、`liveSnapshot()`、`resultForPotions()`、`bestExact[]`/`bestForPotions`/`noteExact`、PortfolioSession 转发）、`search/PotionTieredSession.java`（`tierExplored[]`、`exactOf`、`mergeTier` 调用点、`tierMergedResult/tierPaused/tierNotRun`）、`search/QuickSession.java`（转发）、`Gameplay.java`（TierView 新字段、captureTierViews、showTierView 六态文案）。
+- 构建：BUILD OK 1,372,347 B / 576 entries / 151 源文件；INSTALL OK；sha256 `581296EF3CB6E6B23D9045A4143D5B84584101DBE8EE91CCD99B535428F918D8`；版本 1.0.25。
+- 未跑门禁（user m00732 自测口径）。细节见 `PLAN-BUGS.md` B230、`PLAN-P9.md` §16。

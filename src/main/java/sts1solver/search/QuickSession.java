@@ -499,6 +499,62 @@ public final class QuickSession {
         return this.portfolio == null ? null : this.portfolio.tierResult(i);
     }
 
+    /** B230: the merged (cheap, no replay) answer of tier i. */
+    public Solver.Result tierMergedResult(int i) {
+        if (this.session != null) {
+            return this.session.tierMergedResult(i);
+        }
+        return this.portfolio == null ? null : this.portfolio.tierMergedResult(i);
+    }
+
+    /** B230: did the ladder stop before tier i (an earlier tier already won for free)? */
+    public boolean tierNotRun(int i) {
+        if (this.session != null) {
+            return this.session.tierNotRun(i);
+        }
+        return this.portfolio != null && this.portfolio.tierNotRun(i);
+    }
+
+    /** B230: is tier i the paused tier? */
+    public boolean tierPaused(int i) {
+        if (this.session != null) {
+            return this.session.tierPaused(i);
+        }
+        return this.portfolio != null && this.portfolio.tierPaused(i);
+    }
+
+    /** B230: nodes tier i spent so far (the running tier included). */
+    public int tierExplored(int i) {
+        if (this.session != null) {
+            return this.session.tierExplored(i);
+        }
+        return this.portfolio == null ? 0 : this.portfolio.tierExplored(i);
+    }
+
+    /** B230: the running tier holds a line that drinks exactly its potion count. */
+    public boolean tierHasExact(int i) {
+        if (this.session != null) {
+            return this.session.tierHasExact(i);
+        }
+        return this.portfolio != null && this.portfolio.tierHasExact(i);
+    }
+
+    /** B230: that exact-count line is a win. */
+    public boolean tierExactWin(int i) {
+        if (this.session != null) {
+            return this.session.tierExactWin(i);
+        }
+        return this.portfolio != null && this.portfolio.tierExactWin(i);
+    }
+
+    /** B230: that exact-count line's net HP loss. */
+    public int tierExactNet(int i) {
+        if (this.session != null) {
+            return this.session.tierExactNet(i);
+        }
+        return this.portfolio == null ? 0 : this.portfolio.tierExactNet(i);
+    }
+
     public boolean tierConverged(int i) {
         if (this.session != null) {
             return this.session.tierConverged(i);

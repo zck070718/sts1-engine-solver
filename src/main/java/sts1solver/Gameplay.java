@@ -67,6 +67,18 @@ public final class Gameplay {
         boolean done;
         boolean running;
         boolean skipped;
+        /**
+         * B230 (user m01999 #2): what this tier has actually done, so the panel can stop saying
+         * "无结果" for a tier that ran for minutes. explored = nodes spent; hasExact/exactWin/exactNet
+         * describe the line with EXACTLY this tier's potion count, if the running search holds one.
+         * All four are cheap flags refreshed on every slice -- the plan itself is not rebuilt per frame.
+         */
+        int explored;
+        boolean pausedTier;
+        boolean notRun;
+        boolean hasExact;
+        boolean exactWin;
+        int exactNet;
     }
     /**
      * m00448 (user m00448 #4): the end-turn risk prediction, kept on screen as a warning row.
@@ -981,13 +993,23 @@ public final class Gameplay {
             TierView v = tierViews[i];
             // The job already keeps the best line per tier (PotionTieredSession.mergeTier), and
             // Solver.better is package-private there, so mirroring is enough.
-            Solver.Result r = job.tierResult(i);
+            //
+            // B230 (user m01999 #2): tierMergedResult() is the NO-REPLAY accessor. tierResult() would
+            // build the running tier's exact-count line (one full replay) and this runs every slice.
+            // The 切换 press asks for that line on demand instead (showTierView).
+            Solver.Result r = job.tierMergedResult(i);
             if (r != null) {
                 v.result = r;
             }
             v.done = job.tierConverged(i);
             v.running = job.tierRunning(i);
             v.skipped = job.tierSkipped(i);
+            v.explored = job.tierExplored(i);
+            v.pausedTier = job.tierPaused(i);
+            v.notRun = job.tierNotRun(i);
+            v.hasExact = job.tierHasExact(i);
+            v.exactWin = job.tierExactWin(i);
+            v.exactNet = job.tierExactNet(i);
         }
     }
 
@@ -1017,6 +1039,9 @@ public final class Gameplay {
             v.result = run.tier(i);
             v.done = run.done(i);
             v.skipped = run.skipped(i);
+            // B230: a restored answer IS an exact-count line (mergeTier only stores those), and the
+            // node count of the old run is not part of the snapshot -- say nothing rather than 0.
+            v.hasExact = v.result != null;
             tierViews[i] = v;
         }
         tierViewIdx = -1;
@@ -1067,23 +1092,74 @@ public final class Gameplay {
             return;
         }
         TierView v = tierViews[idx];
+        if (v.result == null && v.running) {
+            // B230 (user m01999 #2): build the running tier's exact-count line NOW (one replay of the
+            // line the search already holds). A press is a cold path; the per-slice refresh above
+            // deliberately does not do this. The result is cached on the view for this press.
+            Solver.Result now = tierResultNow(idx);
+            if (now != null) {
+                v.result = now;
+                v.hasExact = true;
+            }
+        }
         showPlan(v.result);
         if (v.result == null) {
             if (autopilot) {
                 autopilot = false;
             }
-            status = "第" + (idx + 1) + "档（" + idx + " 瓶）：无结果"
-                    + (v.skipped ? "（已跳过，未计算）" : "");
+            // B230 (user m01999 #2): "无结果" was a lie for a tier that had been searched for minutes.
+            // Say what actually happened: running / finished without an exact-count line / skipped.
+            String head = "第" + (idx + 1) + "档（" + idx + " 瓶）：";
+            if (v.running) {
+                status = head + "正在算（已算 " + v.explored + " 节点）"
+                        + (v.hasExact
+                            ? "；已有恰好 " + idx + " 瓶" + (v.exactWin ? "获胜" : "") + "线，预计 -"
+                              + v.exactNet + " HP（按「切换」再按一次查看）"
+                            : "；还没有恰好 " + idx + " 瓶的线");
+            } else if (v.notRun) {
+                status = head + "没单独算：第" + idx + "档已经做到零掉血获胜，多喝一瓶不会更省血";
+            } else if (v.pausedTier) {
+                status = head + "已暂停（算过 " + v.explored + " 节点），还没找到恰好 " + idx + " 瓶的线"
+                        + "；点「计算」继续算这一档";
+            } else if (v.done || v.explored > 0) {
+                status = head + (v.explored > 0 ? "算过 " + v.explored + " 节点，" : "算完了，")
+                        + "没找到恰好 " + idx + " 瓶的线";
+            } else if (v.skipped) {
+                status = head + "已跳过，没算过（没有恰好 " + idx + " 瓶的线）";
+            } else {
+                status = head + "还没开始算";
+            }
         } else if (!v.done) {
-            // m00500 (user m00500 #2): a paused tier's partial line may use FEWER potions than the tier
-            // allows (the search prefers fewer), so say how many it actually drinks instead of letting
-            // "第 2 档（1 瓶）" look like a 0-potion plan.
-            status = sts1solver.search.PlanText.headline(v.result) + "　（第" + (idx + 1) + " 档 · 未算完，当前最优"
-                    + (v.result.potionsUsed == idx ? "" : "：用药水 " + v.result.potionsUsed + " 瓶") + "）";
+            // B230: v.result is now always an EXACT-count line (mergeTier keeps nothing else), so the
+            // old "may use fewer potions than the tier allows" caveat is gone -- that line would have
+            // been a lower tier's answer shown under this tier's name.
+            status = sts1solver.search.PlanText.headline(v.result) + "　（第" + (idx + 1) + " 档 · 未算完，当时最优：恰好 "
+                    + v.result.potionsUsed + " 瓶）";
         } else {
-            status = sts1solver.search.PlanText.headline(v.result) + "　（第" + (idx + 1) + " 档）";
+            status = sts1solver.search.PlanText.headline(v.result) + "　（第" + (idx + 1) + " 档 · 恰好 "
+                    + v.result.potionsUsed + " 瓶）";
         }
         Hud.set(lines());
+    }
+
+    /**
+     * B230 (user m01999 #2): the running tier's exact-count answer, built on demand.
+     *
+     * <p>Costs one replay of a line the search already holds (milliseconds). Called from a 切换 press
+     * only: captureTierViews() runs every slice and must never take this path.
+     */
+    private static Solver.Result tierResultNow(int idx) {
+        try {
+            if (quick != null) {
+                return quick.tierResult(idx);
+            }
+            if (parked != null) {
+                return parked.tierResult(idx);
+            }
+        } catch (Throwable t) {
+            Log.warn("tier view (B230): could not build the line of tier " + (idx + 1) + ": " + t);
+        }
+        return null;
     }
 
     public static String tierViewLabel() {

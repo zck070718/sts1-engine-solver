@@ -92,6 +92,8 @@ public final class PotionTieredSession {
      * 停止 (or a 跳过 of the last tier) cut short; only real answers may enter PlanCache.
      */
     private String endWhy = "";
+    /** B230: the ladder stopped at "proven" -- later tiers were never searched. */
+    private boolean provenStop;
     private volatile boolean stopRequested;
     /**
      * m00448 (user m00448 #1): the job was stopped / its budget ran out with cells left. Everything
@@ -115,6 +117,12 @@ public final class PotionTieredSession {
     private final boolean[] tierConverged;
     /** P9: tiers the player skipped with 跳过 (0-based), for the log and the status line. */
     private final java.util.TreeSet<Integer> skipped = new java.util.TreeSet<Integer>();
+    /**
+     * B230 (user m01999 #2): nodes each tier spent (a cell's nodes are added when the cell ends, the
+     * running one is added live by {@link #tierExplored}). The panel needs it to tell "已跳过，一点没算"
+     * apart from "算了很多，只是没有恰好 N 瓶的线".
+     */
+    private final int[] tierExplored;
 
     public PotionTieredSession(World world, int[] ladder, int layers, long budgetMs, int maxNodes) {
         this.root = world;
@@ -145,6 +153,7 @@ public final class PotionTieredSession {
         }
         this.tierResult = new Solver.Result[this.limits.length];
         this.tierConverged = new boolean[this.limits.length];
+        this.tierExplored = new int[this.limits.length];
         this.rungShares = rungShares(this.ladder.length);
         this.cellMode = this.limits.length > 1 && Limits.potionOrderBeam();
     }
@@ -257,6 +266,25 @@ public final class PotionTieredSession {
     }
 
     /**
+     * B230 (user m01999 #2): the line the session found for a tier's EXACT potion count.
+     *
+     * <p>{@link Solver.Session#resultForPotions} builds it from the per-count table (a replay, so this
+     * is a cold path: tier end, skip, pause, 切换). Falls back to the session's own answer, which
+     * {@link #mergeTier} then rejects if it drinks the wrong number of bottles -- the strict rule the
+     * user chose (m01989) must not be softened by this helper.
+     */
+    private static Solver.Result exactOf(Solver.Session s, int limit) {
+        if (s == null) {
+            return null;
+        }
+        Solver.Result r = s.resultForPotions(limit);
+        if (r != null) {
+            return r;
+        }
+        return s.result();
+    }
+
+    /**
      * P9 (user m00273 #1): a tier's answer is only an answer for THAT tier when the line drank exactly
      * {@code limits[i]} potions. A line that used fewer bottles belongs to a lower tier and is already
      * shown there; showing it here again would make "第 2 档" look like a 0-potion plan.
@@ -324,11 +352,21 @@ public final class PotionTieredSession {
         Solver.Session dropped = this.current;
         if (dropped != null) {
             Solver.Result partial = dropped.result();
-            this.mergeTier(from, partial);
+            if (partial == null) {
+                // B230 (user m01999 #2): the session has not ended, so result() is still null. The old
+                // code merged null here and the line the tier had already found was LOST on 跳过 --
+                // the tree was then thrown away. Ask the live tree instead.
+                partial = dropped.liveSnapshot();
+            }
+            // The tier's OWN answer: exactly its bottle count. result()/liveSnapshot() are the
+            // session's global best, which may drink fewer bottles and must not be shown as this tier.
+            Solver.Result exact = exactOf(dropped, this.limits[from]);
+            this.mergeTier(from, exact == null ? partial : exact);
             this.merge(partial);
             // The frontier is thrown away, so its work has to be folded into the totals here:
             // nodes() only adds current.nodes() while current is non-null.
             this.nodesDone += dropped.nodes();
+            this.tierExplored[from] += dropped.nodes();
             this.expansionsDone += dropped.expansions();
             this.current = null;
         }
@@ -403,14 +441,63 @@ public final class PotionTieredSession {
         if (done != null) {
             return done;
         }
-        // m00500 (user m00500 #2): a paused or still-running tier has not merged its answer yet
-        // (mergeTier only runs when the tier ends), so its partial best lived only inside the
-        // running session and 切换 reported "无结果" for a tier that HAD produced a line. Show the
-        // tree's current best; the panel labels it "未算完，当前最优", so it is not sold as final.
+        // m00500 #2 / B230 (user m01999 #2): a running tier has not merged its answer yet, so on-demand
+        // ask the session for a line that drinks EXACTLY this tier's bottles. The old code returned
+        // the session's global best, which mergeTier would have rejected -- i.e. 切换 showed a
+        // lower tier's line under this tier's name, and after the merge it showed nothing at all.
+        //
+        // This path RUNS A REPLAY (Solver.buildResult), so it is called on a 切换 press only, never
+        // per frame: Gameplay.captureTierViews uses tierMergedResult() instead.
         if (this.current != null && this.tier == i) {
-            return this.current.result();
+            return exactOf(this.current, this.limits[i]);
         }
         return null;
+    }
+
+    /** B230: the merged answer of tier {@code i} (cheap, no replay); null while it has none. */
+    public Solver.Result tierMergedResult(int i) {
+        if (i < 0 || i >= this.tierResult.length) {
+            return null;
+        }
+        return this.tierResult[i];
+    }
+
+    /** B230: nodes tier {@code i} spent so far, the running tier included. */
+    public int tierExplored(int i) {
+        if (i < 0 || i >= this.tierExplored.length) {
+            return 0;
+        }
+        int n = this.tierExplored[i];
+        if (this.current != null && this.tier == i) {
+            n += this.current.nodes();
+        }
+        return n;
+    }
+
+    /** B230: did the ladder stop before tier i because an earlier tier already won for free? */
+    public boolean tierNotRun(int i) {
+        return this.provenStop && !this.cellMode && i > this.tier;
+    }
+
+    /** B230: is tier i the paused tier? (a paused job keeps its tree; "paused" is not "finished"). */
+    public boolean tierPaused(int i) {
+        return this.paused && this.current != null && this.tier == i;
+    }
+
+    /** B230: does the running tier already hold a line with EXACTLY its potion count? Cheap. */
+    public boolean tierHasExact(int i) {
+        return i >= 0 && i < this.limits.length && this.current != null && this.tier == i
+                && this.current.hasLineForPotions(this.limits[i]);
+    }
+
+    /** B230: is that exact-count line a win? Cheap; false when there is none. */
+    public boolean tierExactWin(int i) {
+        return tierHasExact(i) && this.current.lineWinForPotions(this.limits[i]);
+    }
+
+    /** B230: that exact-count line's net HP loss; 0 when there is none. Cheap. */
+    public int tierExactNet(int i) {
+        return tierHasExact(i) ? this.current.lineNetForPotions(this.limits[i]) : 0;
     }
 
     public boolean tierConverged(int i) {
@@ -628,7 +715,15 @@ public final class PotionTieredSession {
         // nodes are still counted through nodes() (nodesDone + current.nodes()). Adding them now would
         // count the same work twice after the second pause.
         if (this.current != null) {
-            this.merge(this.current.result());
+            Solver.Result snap = this.current.result();
+            if (snap == null) {
+                // B230: pausing a RUNNING tier used to merge null, so the答案 the tree already held was
+                // not visible through 切换 until the job resumed and ended. Take the live tree's best.
+                snap = this.current.liveSnapshot();
+            }
+            this.merge(snap);
+            Solver.Result exact = exactOf(this.current, this.limits[this.tier]);
+            this.mergeTier(this.tier, exact == null ? snap : exact);
         }
         this.paused = true;
         this.pausedAt = System.currentTimeMillis();
@@ -678,6 +773,9 @@ public final class PotionTieredSession {
         // out of work. "skipped" means the player jumped over the remaining tiers, so the line is the
         // best of what WAS searched, not a converged answer for this fight -- it must not be cached.
         this.endWhy = why;
+        // B230: "proven" means the ladder stopped because an earlier tier already won for free; the
+        // later tiers were never searched, and the panel must say that instead of "还没开始算".
+        this.provenStop = "proven".equals(why);
         if (this.best != null) {
             this.best.totalNodes = this.nodesDone;
             this.best.totalExpansions = this.expansionsDone;
@@ -704,11 +802,16 @@ public final class PotionTieredSession {
     }
 
     private void tierDone(Solver.Result r) {
+        Solver.Session done = this.current;
         if (this.tier == 0) {
             this.baseline = r;
         }
         this.merge(r);
-        this.mergeTier(this.tier, r);
+        // B230 (user m01999 #2): hand mergeTier the line that drinks EXACTLY this tier's bottles. r is
+        // the session's global best, which usually drank fewer, so mergeTier dropped it and the tier
+        // ended with converged=true and no answer at all.
+        this.mergeTier(this.tier, exactOf(done, this.limits[this.tier]));
+        this.tierExplored[this.tier] += done == null ? 0 : done.nodes();
         this.tierConverged[this.tier] = true;
         this.logTier(r);
         this.current = null;
@@ -742,8 +845,11 @@ public final class PotionTieredSession {
                     + " potions=" + this.baseline.potionsUsed + " win=" + this.baseline.win
                     + " cells=" + (cellIndex() + 1) + "/" + totalCells());
         }
+        Solver.Session done = this.current;
         this.merge(r);
-        this.mergeTier(this.tier, r);
+        // B230: same rule as tierDone -- the cell's OWN exact-count line, not its global best.
+        this.mergeTier(this.tier, exactOf(done, this.limits[this.tier]));
+        this.tierExplored[this.tier] += done == null ? 0 : done.nodes();
         this.tierConverged[this.tier] = true;
         this.logCell(r);
         this.current = null;

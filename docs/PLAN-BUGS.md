@@ -5873,3 +5873,24 @@ src/main/java/sts1solver/drive/Driver.java：
 - **风险**：①`pause("hold")` 会对刚建的空档做一次 `merge(current.result())`，该结果为空/未定型时 merge 有 null 守卫（`PotionTieredSession.merge` 首行判空），不会写脏 best；②cell 模式下 hold 会先 `startCell()` 再暂停，若该 cell 预算已耗尽则 `startCell()` 自己 `pause("time")`，`pause("hold")` 直接返回，不会双暂停；③暂停中连续跳档会连续建/丢空 Session，每档一条 `potion tier: start` 日志，属预期噪声；④本次未改 proven 短路，档 0 证优时后档仍不跑（P9 既有设计）。
 - **对 mod 的影响**：面板在暂停后按跳过仍显示暂停，档位行前进一档；「切换」能看已算过的档且不再出现「已跳过，未计算」；只有「计算」才开算；自动出牌、缓存键、深搜不受影响。暂停树保留到战斗结束/TTL（与现有暂停一致）。
 - **验证**：首轮 BUILD OK 1,369,403 B / INSTALL OK（sha256 `94EAFF2E…B52F`）；发布 1.0.24 重新构建 1,369,404 B（sha256 `84EA3562A6EE3EBCA22C6B7A8C71F68FB3BF5BBB78EBDFA2CF84632696EBD45F`），本机 mods 因游戏运行未替换（关游戏后跑 `tools\install.ps1 -SkipBuild`），工坊已更新。未跑 `tools/run.ps1`（user m00732 自测口径）。实机观察点：暂停后按跳过出现 `quick skip (held): tier=1 still paused`、状态行含「仍暂停」、切换第 1 档仍显示「未算完，当前最优」。
+
+
+---
+
+## B230 档位内「没有恰好 N 瓶的线」被当成「无结果」；重开一次搜索就把已算出的档清空（user m01910 / m01971 / m01989 / m01999，2026-11-30，**已实现并安装，待实机**）
+
+- **现象**：第 1 档（恰好 0 瓶）算完／算到一半有当时最优，切到第 2 档（恰好 1 瓶）显示「无结果」；第 2 档算完后切回第 1 档又显示「第一档没有算」；暂停后「切换」把有结果的档显示成「无结果（已跳过，未计算）」。
+- **审计结论（三条独立）**：
+  1. **没有按瓶数留档**：`Solver.Session` 只有全局 `this.best`（`Solver.java:5333/5343` 两处赋值），档 i 用 `limitPotionUses(i)` 搜索，但「最多 i 瓶」的最优线几乎总是更少瓶的线 ⇒ `mergeTier`（`PotionTieredSession.java:264-275`，只收 `r.potionsUsed == limits[i]`）全部拒收 ⇒ `tierConverged[i]=true` 而 `tierResult[i]=null`。放宽 `mergeTier` 只能把低档线冒充高档（用户 m01989 明确禁止）。
+  2. **算过的档没有快照**：`Session.result` 只在 `finish()` 赋值（`Solver.java:4823-4825`），运行中的档只能靠 `current.result()` 兜底，恒为 null；`skipTier` 里 `partial = dropped.result()` 因此也是 null ⇒ 跳过时已算出的线直接丢弃。
+  3. **跨搜索保表只在缓存命中时生效**（这一点此前答错，已纠正）：`startQuickSolve` 无条件 `clearTierViews()`（`Gameplay.java:1370` 附近），只有 `PlanCache` 命中并 `restoreTierViews(run)` 时才恢复；棋盘一动 `PlanCache.retain` 删条目（实测日志 `dropped 1 entries kept=0`）⇒ 旧档随视图表一起消失。B227 的「同局面保留」确实做了，但覆盖面只有缓存命中这一条路。
+- **修法（A/B2/B/C/C2 五项，D 判定无需改动）**：
+  - **A** `Solver.java`：`finish(boolean)` 拆出 `private Result buildResult(Node node, boolean allowDeepest, boolean extendLine)`（只构造 Result，不动 finished/paused/snapshotTaken）；新增 `public Result liveSnapshot()`、`public Result resultForPotions(int used)`；`resultForPotions` 若扩展后的线瓶数变了，则改用不扩展的重建，保证「恰好 N 瓶」。
+  - **B2** `Solver.java`：新增 `Node[] bestExact`（按瓶数槽位），在 `this.best` 两处更新点旁用同一规则（forcedOk、win 优先、同 win 比 score）记 `node3.potionsUsed` 对应最优；新增 `hasLineForPotions/lineWinForPotions/lineNetForPotions`（廉价、无 replay）。
+  - **B** `PotionTieredSession.java`：`tierDone/cellDone/skipTier/pause` 一律把 `exactOf(session, limits[i])`（`resultForPotions`，空则回退 `result()`）交给 `mergeTier`；新增 `int[] tierExplored` 记每档花掉的节点；`tierResult(i)` 改为严格（只给恰好瓶数线，且会 replay，仅供「切换」按需调用），新增 `tierMergedResult(i)`（无 replay，供每帧 `captureTierViews` 用）；`skipTier` 里 `partial==null` 时用 `liveSnapshot()`。
+  - **C** `Gameplay.java`：`TierView` 增 `explored/pausedTier/notRun/hasExact/exactWin/exactNet`；`captureTierViews` 改用 `tierMergedResult`；`showTierView` 六态文案——正在算（已算 N 节点，有精确线时提示「已有恰好 i 瓶获胜线，预计 -X HP」）／已暂停（算过 N 节点，点「计算」继续）／前档已零掉血证优所以没单独算／算过 N 节点没找到恰好 i 瓶／已跳过没算过／还没开始算；删除「无结果（已跳过，未计算）」。
+  - **C2**：实时提示复用现有 `refreshPreview`/预览线，不新增每次切片的 replay；**D**：`PlanCache.answerable` 门槛（只存完整线）与 SL 的 `shownFor` 语义保持不变——B2 之后 `tierResult` 里只可能是精确线，不需要再加 exact 标记。
+- **代价**：`buildResult` 每次含一次 replay + 败线最多 8 步延展，只在档边界/暂停/按键时调用（毫秒级）；`bestExact` 每档一个 Node 引用（不复制路径），每节点多一次整数比较；`tierExplored` 每档一个 int。
+- **风险**：①`buildResult` 从「只认 this.best」改为「认任意 Node」，`provenOptimal`/`netHpLoss`/`planVerified` 必须按该节点算，不能串到全局 best（已用 `node == this.best` 守卫）；②面板数值会变——第 2 档不再显示更省瓶的低档线，属预期修正；③「没有恰好 N 瓶」会如实显示为没有，而不是拿别的档顶替（用户 m01989 决策）；④proven 短路保留：档 0 零掉血证优时后档不跑，现在文案明确写「没单独算：第 N 档已经做到零掉血获胜」，不再含糊成「无结果」。
+- **对 mod 的影响**：面板「切换」在任意算过的档都有内容（含暂停档、算完但无精确线的档）；节点数/耗时略增（每节点一次比较）；自动出牌、缓存键、深搜不受影响。
+- **验证**：BUILD OK 1,372,347 B / 576 entries / 151 源文件；INSTALL OK，sha256 `581296EF3CB6E6B23D9045A4143D5B84584101DBE8EE91CCD99B535428F918D8`；版本 1.0.25。未跑 `tools/run.ps1`（user m00732 自测口径）。实机观察点：第 2 档状态行出现「恰好 1 瓶」字样或「算过 N 节点，没找到恰好 1 瓶的线」；暂停后切换任何算过的档都不再出现「无结果」。
