@@ -3391,3 +3391,6 @@ user m00005「查看最新日志，分析内存占用过大的原因」→ m0043
 - 改动：`search/Solver.java`（`buildResult(Node,boolean,boolean)`、`liveSnapshot()`、`resultForPotions()`、`bestExact[]`/`bestForPotions`/`noteExact`、PortfolioSession 转发）、`search/PotionTieredSession.java`（`tierExplored[]`、`exactOf`、`mergeTier` 调用点、`tierMergedResult/tierPaused/tierNotRun`）、`search/QuickSession.java`（转发）、`Gameplay.java`（TierView 新字段、captureTierViews、showTierView 六态文案）。
 - 构建：BUILD OK 1,372,347 B / 576 entries / 151 源文件；INSTALL OK；sha256 `581296EF3CB6E6B23D9045A4143D5B84584101DBE8EE91CCD99B535428F918D8`；版本 1.0.25。
 - 未跑门禁（user m00732 自测口径）。细节见 `PLAN-BUGS.md` B230、`PLAN-P9.md` §16。
+
+- 发布：GitHub `2e2c13b`（10 文件，+523/−66，`PUSH OK`，`ls-remote master` 一致）；工坊 3839053516 已更新（`content\sts1-engine-solver.jar` 1,372,347 B、sha256 `581296EF…F918D8`；`config.json` GBK/936 6,104 B，备份 `config.json.bak-20261130-2240`，`changeNote` 与描述版本行均改 1.0.25），上传日志 `D:\mods-workshop\upload-1.0.25.log` 末尾 `Successfully updated workshop item!`。
+- 本机 `mods` 已替换：`tools\install.ps1 -SkipBuild` → INSTALL OK（游戏当时未运行）。
