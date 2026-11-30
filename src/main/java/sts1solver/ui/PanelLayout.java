@@ -24,8 +24,8 @@ public final class PanelLayout {
      * upgrades, potions) are priced into the score.
      */
     public static final String[] IDS = {
-            "solve", "step", "auto", "seconds", "nodes", "pace", "potion", "growth", "collapse",
-            "hide"};
+            "solve", "step", "auto", "seconds", "nodes", "pace", "potion", "growth", "switch",
+            "skip", "recompute", "copy", "collapse", "hide"};
 
     /**
      * Button labels, same order (seconds/nodes/pace/potion/growth/hide/auto are overridden with live state).
@@ -34,8 +34,8 @@ public final class PanelLayout {
      * 1.3 s for a whole fight; the button cycles the per-action delay.
      */
     public static final String[] LABELS = {
-            "计算", "执行一步", "自动出牌", "秒数", "节点", "节奏", "药水", "局外收益",
-            "收起", "隐藏"};
+            "计算", "执行一步", "自动出牌", "秒数", "节点", "节奏", "药水", "局外收益", "切换",
+            "跳过", "重算", "复制计划", "收起", "隐藏"};
 
     private PanelLayout() {
     }
@@ -55,9 +55,10 @@ public final class PanelLayout {
     /**
      * The "导出报告" button in the header band (player feedback request, 1.0.0).
      *
-     * <p>Deliberately NOT a grid entry: the grid is 2 x 5 and a sixth row would push the whole panel
-     * down for a button nobody presses twice. The header band already reserves 64 px of empty space
-     * to the right of the title.
+     * <p>Deliberately NOT a grid entry: the grid is now 2 x 7 (P9, user m00005 added 跳过/切换;
+     * user m00711 added 重算/复制计划)
+     * and the button is not pressed twice. The header band already reserves 64 px of empty space to
+     * the right of the title.
      */
     public static float[] reportRect(float screenWidth, float screenHeight, float scale) {
         float w = 84.0f * scale;
@@ -161,7 +162,7 @@ public final class PanelLayout {
     }
 
     /**
-     * The tab drawn while the whole overlay is hidden (F11 / the 隐藏 button).
+     * The tab drawn while the whole overlay is hidden (the 隐藏 button).
      *
      * <p>Without it, hiding the panel was a one-way door: the only way back was a hotkey.
      */

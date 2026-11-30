@@ -305,7 +305,7 @@ public final class Probe {
                 Probe.check(Driver.combatOver(), "a plain dying monster IS the end of the fight", "halfDead=false");
             }
         });
-        Probe.step("S2 F8 clears a running autopilot", new Runnable(){
+        Probe.step("S2 计算 clears a running autopilot", new Runnable(){
 
             @Override
             public void run() {
@@ -318,7 +318,7 @@ public final class Probe {
                 boolean bl = Gameplay.autopilot();
                 Gameplay.solveLive();
                 Probe.check(bl || !Gameplay.autopilot(), "autopilot was on before the second solve", "before=" + bl);
-                Probe.check(!Gameplay.autopilot(), "F8 stops autopilot instead of resuming it", "autopilot=" + Gameplay.autopilot());
+                Probe.check(!Gameplay.autopilot(), "计算 stops autopilot instead of resuming it", "autopilot=" + Gameplay.autopilot());
             }
         });
         Probe.core("S3 no world is left installed after a search", new Runnable(){
@@ -897,7 +897,7 @@ public final class Probe {
                 }
             }
         });
-        Probe.step("S62 the F8 solve runs in slices and reports how many worlds it reviewed", new Runnable(){
+        Probe.step("S62 the 计算 solve runs in slices and reports how many worlds it reviewed", new Runnable(){
 
             @Override
             public void run() {
@@ -910,7 +910,7 @@ public final class Probe {
                 PlanCache.clear();
                 Gameplay.reset();
                 Gameplay.startQuickSolve();
-                Probe.check(Gameplay.quickSearching(), "F8 starts a sliced search instead of blocking", "");
+                Probe.check(Gameplay.quickSearching(), "计算 starts a sliced search instead of blocking", "");
                 String progress = String.join(" | ", Gameplay.lines());
                 Log.info("  S62 progress: " + progress);
                 Probe.check(progress.contains("条世界线"), "the progress line counts reviewed worlds", progress);
@@ -952,7 +952,7 @@ public final class Probe {
                 Gameplay.setBudgetCapForTest(1200L);
                 long budget = Gameplay.solveBudgetForTest();
                 Probe.check(budget > 0L && budget <= 1200L,
-                        "a replan takes its budget from the same settings entry as F8", "" + budget);
+                        "a replan takes its budget from the same settings entry as 计算", "" + budget);
                 Probe.check(budget != 4000L,
                         "a replan no longer uses the old hardcoded 4 seconds", "" + budget);
                 boolean started = Gameplay.replanFromCurrentState("S81");
@@ -3324,8 +3324,11 @@ public final class Probe {
             @Override
             public void run() {
                 // B143 (user m10519): "stop" is gone (solve itself stops), "growth" is new.
+                // P9 (user m00005): 跳过 and 切换 were added; user m00711 added 重算 and 复制计划 --
+                // the grid is 2 x 7 now (fourteen buttons, so the last row is full).
                 String[] expected = {"solve", "step", "auto", "seconds",
-                        "nodes", "pace", "potion", "growth", "collapse", "hide"};
+                        "nodes", "pace", "potion", "growth", "switch", "skip", "recompute", "copy",
+                        "collapse", "hide"};
                 boolean same = sts1solver.ui.PanelLayout.IDS.length == expected.length;
                 for (int i = 0; same && i < expected.length; i++) {
                     same = expected[i].equals(sts1solver.ui.PanelLayout.IDS[i]);
@@ -3943,7 +3946,7 @@ public final class Probe {
             }
         });
 
-        Probe.core("S45 a simulated reward screen never writes the real one (F8 leak)", new Runnable(){
+        Probe.core("S45 a simulated reward screen never writes the real one (计算 leak)", new Runnable(){
             @Override
             public void run() {
                 boolean liveScreenUp = AbstractDungeon.isScreenUp;
@@ -14852,7 +14855,7 @@ Probe.core("S134 B84: a select screen opened by a power (Foresight scry) still g
                 Synthetic.build(spec2, new Synthetic.SyntheticStep());
                 Gameplay.reset();
                 Gameplay.solveLive();
-                Probe.check(Gameplay.hasPlan(), "F8 produced a plan for the live fight", Gameplay.lines().isEmpty() ? "" : Gameplay.lines().get(0));
+                Probe.check(Gameplay.hasPlan(), "计算 produced a plan for the live fight", Gameplay.lines().isEmpty() ? "" : Gameplay.lines().get(0));
                 SpriteBatch spriteBatch = new SpriteBatch();
                 try {
                     String string;

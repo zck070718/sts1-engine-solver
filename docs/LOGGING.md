@@ -12,7 +12,7 @@
 | 不进控制台 | 故意不 `System.out`：ModTheSpire 的控制台是 Swing `JTextArea`，每次 flush 在调用线程整块重排（P1-2d 实测把一场战斗一半时间花在那）。solver.log 是唯一通道 |
 | 体量 | B39 之前是 68,722,617 字节 / 834,286 行（一个文件累积几十次运行）；B39 之后每会话一个文件，单文件 16 MB 上限，`logs\` 合计 ≤ 200 MB / ≤ 30 个 |
 | 编码 | B39 起**统一 UTF-8**，每个文件第一行是 `# sts1-solver log v2 utf-8 …`；2026-10-30 之前归档下来的旧文件仍是混编码（旧段用 `[Text.Encoding]::GetEncoding(936)` 读） |
-| 每场的量 | 一次 F8 求解 **5–10 行**（started / summary / plan / wall clock / profile / A3），`-Mode longrun` 36 秒跑下来共 42 行 |
+| 每场的量 | 一次「计算」求解 **5–10 行**（started / summary / plan / wall clock / profile / A3），`-Mode longrun` 36 秒跑下来共 42 行 |
 
 ## 2. 会不会拖慢计算：不会（有实测）
 

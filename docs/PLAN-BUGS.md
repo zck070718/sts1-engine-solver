@@ -5789,3 +5789,59 @@ src/main/java/sts1solver/drive/Driver.java：
 - **预算挡位核查（m01260 第 1 条）**：`ui/Budget.java:20` `SECONDS={0,60,120,300,600}`、`:21` `NODES={0,100000,200000,400000,1000000}`；`ui/DeepBudget.java:38` `UNLIMITED=1000000000L`、`:55-64` `settingsSeconds<=0 → UNLIMITED`，否则 `clamp(10,600)` 后 boss ×2（仍 ≤600）再 ×1000。⇒ 只有 0 挡是 1e9（不限），60/120/300/600 分别 60/120/300/600 秒（boss 翻倍，600 挡封顶 600 秒），节点挡同理，无越界。
 
 - **发布（user m01385，1.0.21）**：`docs/WORKSHOP-DESCRIPTION.md` 版本行改 1.0.21 并加本版说明；`resources/ModTheSpire.json` 的 `version` 由 1.0.19（1.0.20 漏更）改为 1.0.21，重新 `tools\build.ps1` → 150 源文件、574 entries、**1,356,173 B**，`tools\install.ps1 -SkipBuild` → `INSTALL OK`（sha256 `838A660D7DFDA673BCB9DF79D02E55BC237247EE978E31B00A024B89C2EF088F`）；工坊暂存 `content\sts1-engine-solver.jar` 同步该 jar，`config.json`（GBK/936 无 BOM，5,320 B，备份 `config.json.bak-20261129c`）同步 description 的版本行与 changeNote；上传第一次 `Workshop item update failed. SteamResult=Fail`，重跑即 `Successfully updated workshop item!`（条目 3839053516）。GitHub 同一提交。
+
+---
+
+## B224 暂停后「跳过」失灵 / 已算过的档切换显示无结果 / 切回智能标题不变（user m00500，2026-11-30，**已实现并安装，待实机**）
+
+- **现象**：①算到一半按「停止」，再按「跳过」——按钮不响应（或提示没有可跳过的档位），计算停在原处，用户质问「我按下跳过不就是要算后面的挡位吗」；②第 1 档算过、暂停时也给出了当前最优（最长存活线），点「切换」到第 1 档却显示「无结果」；③钉在第 3 档时切回「智能」，路线标题仍写第 3 档。
+- **根因**：
+  - ①按钮与入口都只看 `quick`。暂停由 `tickQuick` 检到后走 `finishQuick()`，后者 `quick = null` 并把任务移进 `parked`（Gameplay 的停放字段）。`canSkipTier()` 判 `quick != null && quick.canSkipTier()`，`skipTier()` 开头 `if (quick == null) return;` ⇒ 暂停之后按钮恒灰、调用恒无效。另：`PortfolioSession.advance` 每个 slice 都 `if (stopRequested) current.requestStop()`，暂停遗留的 stop 不清会把新档第一片就停掉。
+  - ②`PotionTieredSession.tierResult[i]` 只由 `mergeTier` 写，而 `mergeTier` 只在 `tierDone/cellDone/skipTier` 调用；暂停的档走不到 `tierDone` ⇒ 数组里是 `null`，尽管 `current.result()` 里已有暂停线。
+  - ③面板画的是 `Hud.set()` 缓存的那份 List（`Hud.drawNow(sb,l)` → `Panel.render(sb,l)`），不是每帧 `Gameplay.lines()`；`showTierView(-1)` 只改 `status` 就 return，缓存没刷新。
+- **修法**：
+  - `Gameplay.resumeParkedJob(long extraMs)`（新）：把 `parked` 接回成 `quick`（`canResumeParked` → `RenderState/ViewState.capture` → `job.resume` → 清停放字段 → 重建 `quickCacheKey/quickBefore/quickView/quickStartedAt` → `beginSearchAudit` → `resetSlowSteps/clearPreview/Hud.markStep`）。`startQuickSolve` 的续算分支改为调它。
+  - `canSkipTier()`：`quick != null` 走原路；否则认 `parked`（未结束、可跳、`inFight()`、同一 `AbstractDungeon.player`、`boardStamp` 相同）。
+  - `skipTier()`：`quick == null && parked != null` 时先 `resumeParkedJob(0L)`（**不额外给预算**），接不上则 `releaseParked` 并提示局面已变化；仍无 `quick` 时提示先点计算。
+  - `PotionTieredSession.skipTier()`：开头清暂停（`idle = now - pausedAt` 补进 `startedAt`、`paused=false`、`stopRequested=false`）；`canSkipTier()` 去掉 `!paused/!stopRequested`。`QuickSession.skipTier()` 同步清暂停（`lastProgressAt=now`）。`Solver.PortfolioSession.skipTier()` 转发前 `stopRequested=false`。
+  - `tierResult(i)`：已合并结果为空且 `current != null && tier == i` 时返回 `current.result()`；`Gameplay.showTierView` 的未算完分支补「用药水 j 瓶」，`idx<0` 分支补 `Hud.set(lines())`。
+- **代价**：`resumeParkedJob` 复用已有续算路径（一次 `Digest.ofCurrent` + 一次渲染/视图快照，与点「计算」同价）；`tierResult` 回落零分配；切视图多一次 `Hud.set`。
+- **风险**：暂停中跳过不补预算，剩余时间少时新档只算开头（行为正确但观感偏弱）；`boardStamp` 一变即拒绝接回（需重新计算）；`tierResult` 回落给出的是部分解，面板已标「未算完，当前最优」。
+- **对 mod 的影响**：只动面板三键与档位视图语义，搜索口径、自动出牌、缓存键不变；无药水战斗两键仍置灰。
+- **验证**：`tools\build.ps1` BUILD OK（1,361,302 B）；`tools\install.ps1` INSTALL OK（sha256 `60DAB23A491A2C76927E5C73B330684F4F9DF2464576251DA894370D7165B50F`）。未跑门禁（user m00732 自测口径）。详见 `docs/PLAN-P9.md` §11。
+
+## B225 跳过被判成「整个任务结束」/ 钉住档位后跳过显示已算完（user m00711，2026-11-30，**已实现并安装，待实机**）
+
+- **现象**：①计算中按「跳过」，面板提示「现在没有在算」或「没有正在算的档位」，跳到下一档从未真正发生；②先按「切换」钉在某一档，再按「跳过」，面板仍显示那一档「已算完」的样子，实际上任务还能继续，再点「计算」却没有任何反应。
+- **根因**：`Solver.java:5952 PortfolioSession.skipTier()` 的 javadoc 约定「true 表示梯子走完」，实现却无条件 `return true`（只在 `current.skipTier()` 为真时才置 `finished`）。`QuickSession.java:407` 写 `ended = this.portfolio.skipTier()` ⇒ 普通战斗任何一次跳过都被当成整个任务结束 ⇒ `QuickSession.finished = true` ⇒ 下一帧 `tickQuick`（`Gameplay.java:1310`）直接 `finishQuick()`，刚建好的第 2 档被丢弃、从未 `advance`。日志证据：`potion tier: skip from=0 to=1` 之后同一毫秒出现 `plan cache (B223): stored a converged answer` 与 `solve: QUICK … complete=false reason=stopped`，此后只有 `plan cache: hit`，再无 `quick search: started`。②`finishQuick` 只在 `tierViewIdx < 0` 时 `showPlan(r)`，跳过前按过「切换」就停在旧档的计划；`skipTier` 也不复位 `tierViewIdx`。
+- **修法**：`PortfolioSession.skipTier()` 末尾 `return this.finished;`；`QuickSession` 改 `ended = portfolio.skipTier() && portfolio.finished()`；`Gameplay.skipRunningTier()` 先 `tierViewIdx = -1`（回智能）再跳、再 `captureTierViews`、`showPlan(quick.result())`。
+- **代价**：一次布尔与比较；跳过成功的路径多一次 `captureTierViews`（≤6 指针）。
+- **风险**：若 `PotionTieredSession.skipTier` 因异常不前进，`ended` 为 false，任务会继续（比误判结束安全）。
+- **对 mod 的影响**：只改跳过语义与视图复位，搜索口径不变。
+- **验证**：BUILD OK 1,366,840 B / `INSTALL OK`（sha256 `300EC82F6AE9BEE51A460C55D56E8D5B5FD167ABD503EF0127223EF064705CA1`）。未跑门禁。
+
+## B226 半截答案入缓存：SL 后仍给「当前最优」且「计算」无效（user m00711，2026-11-30，**已实现并安装，待实机**）
+
+- **现象**：算到一半按停止（或一次跳过把任务判死）之后，SL 回来点「计算」：面板立刻显示 SL 前那份「当前最优」，没有任何搜索日志，像是计算键坏了。
+- **根因**：`finishQuick` 的入缓存条件是 `!wasPaused || snapshotAnswer`，不看结果是否真的终局——`reason=stopped`、`complete=false` 的答案照样 `PlanCache.put`；命中分支只 `return` 不建 `QuickSession`；`cacheFits` 也不校验终局性。`Result.reason` 里旧条目还有 `layers` 之类的值，单靠 reason 拦不住。
+- **修法**：`Solver.Result` 新增 `terminal`；`PotionTieredSession.finishAll` 记 `endWhy` 并置 `best.terminal = !"skipped".equals(why)`；`finishQuick` 只在 `!wasPaused && r.terminal` 时入缓存（撤销 B223 的 snapshot 通道）；`cacheFits` 拒绝 `!terminal`。新增「重算」键（`Gameplay.recompute`）删本条缓存并立即重搜。**（入缓存判据已被 B227 修订：以「线是否打到战斗结束」为准，`terminal` 只决定要不要重算。）**
+- **代价**：`Result` 一个 boolean、`PotionTieredSession` 一个字符串引用；每次收尾多一条日志。
+- **风险**：SL 后首屏必须重搜（比旧版慢，但不会再给半截答案）；异常路径若绕过 `finishAll`，该答案不入缓存。
+- **对 mod 的影响**：缓存命中率下降；搜索结果更诚实；其它 mod 无交互。
+- **验证**：同上。日志 grep `plan cache (B226)` 可见 stored / not stored 与 why。
+
+## B227 SL 后拿不到 SL 前的分档结果：只有「重算」一条路（user m01039 / m01077，2026-11-30，**已实现并安装，待实机**）
+
+- **现象**：B226 修完以后，算到一半停止再 SL，点「计算」不再回放任何旧答案，而是从头重搜——用户要的是「SL 前的分档结果（智能 + 各档）」先出来，**第二次**点「计算」才重算；而且同一局面多次 SL 都应继续显示同一份计划，直到按过「重算」或按过第二次「计算」。
+- **根因（判据方向错误，不是实现 bug）**：B226 把「梯子被停止 / 被跳过」（`Result.terminal == false`）当成「半截答案」。用户 m01039 明确：**半截答案只指世界线没有打到战斗结束**；一条已经打赢或已经打死的线，不管梯子有没有跑完，都是答案。于是 `!terminal` 一律拒收，把本来可用的完整线也一起丢了。
+- **修法**（详见 `PLAN-P9.md` §13）：
+  1. 判据拆成三层：`win || lineFinished` = 是不是答案；`terminal` = 要不要重算；`tierConverged` = 文案。
+  2. `PlanCache` 条目由 `Result` 改为 `Run{smart, tiers[], done[], skipped[], snapshot, shownFor}`，SL 时整张分档表一起回放；`showTierView`/`切换` 因此照常可用。
+  3. `finishQuick`：`!wasPaused && terminal` → final 条目；否则只要有完整线 → snapshot 条目；一条完整线都没有 → 不存。`Solver.bestOf` 负责合并各档。
+  4. 「已显示过」不再用全局 `cacheShownKey`，改用 `Run.shownFor`（`WeakReference<AbstractPlayer>`）：SL 会新建玩家对象 ⇒ 自动重新显示；同一玩家再点「计算」才消费快照并重算。
+  5. `cacheFits(Result, allowSnapshot)`：final 与 snapshot 分别放行；门禁用的单参版本行为不变。
+- **代价**：每帧缓存查询从 1 次 Map 查找变成同一量级（命中后多复制 ≤6 个引用与 3 个布尔数组）；状态行多一次分支；`PlanCache` 每条约 40 B 额外开销。无新线程/IO/反射。
+- **风险**：①停止时的屏幕线（未算完）与 SL 后回放的线（完整线最优）可能不是同一条——这是「半截答案」新定义的直接结果，已在 §13.4 写明；②若某条 SL 路径复用同一个 `AbstractPlayer`，第二次 SL 会被当成「已显示」→ 需重算一次，改 `shownFor` 的判据即可；③快照被消费后不可恢复。
+- **对 mod 的影响**：面板 SL 后首屏立刻有计划与档位表（`tierLine` 显示「药水档 N 档（SL 前缓存）」）；自动出牌在快照命中时要求 `planVerified`；其它 mod 无交互。
+- **验证**：`PLAN-P9.md` §13.8 的 8 条；日志 grep `plan cache (B227)` 可见 `stored the ladder's final answer` / `stored a tier snapshot` / `not stored -- no complete line`，以及 `the snapshot was already shown on this board; consumed it and searching again`。
+- **回滚**：`PLAN-P9.md` §13.9。

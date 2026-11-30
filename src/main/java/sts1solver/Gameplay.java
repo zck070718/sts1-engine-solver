@@ -41,6 +41,33 @@ public final class Gameplay {
     private static Solver.Result plan;
     private static int step;
     private static String status;
+
+    /**
+     * P9 (user m00005): one answer per potion tier for the 切换 button. Rebuilt from the running job
+     * on every slice and kept after finishQuick() so the tiers can still be compared once it ends.
+     */
+    private static TierView[] tierViews;
+    /** P9: -1 = 智能 (各档合并后的最优), 0..n-1 = 只看第 i 档. */
+    private static int tierViewIdx = -1;
+    /** P9: the answer 智能 shows; switching back to 智能 restores exactly this, no re-search. */
+    private static Solver.Result smartPlan;
+    /**
+     * P9 (user m00711): 跳过 presses taken while nothing is computing. They are REMEMBERED, not
+     * executed -- the player's rule is that a stopped job only moves when 计算 is pressed, and that
+     * press then starts at tier base+armed instead of tier 0.
+     */
+    private static int tierSkipArmed;
+    /** The tier the remembered skips are counted from; -1 = read it from the job/views. */
+    private static int tierSkipBase = -1;
+    /** P9 (user m00853): 复制计划 shows "已复制" until this stamp; 0 = not flashing. */
+    private static long copyFlashUntil;
+
+    static final class TierView {
+        Solver.Result result;
+        boolean done;
+        boolean running;
+        boolean skipped;
+    }
     /**
      * m00448 (user m00448 #4): the end-turn risk prediction, kept on screen as a warning row.
      *
@@ -201,7 +228,7 @@ public final class Gameplay {
     private static final int DEEP_SLICE_MS = 40;
     private static final int DEEP_MAX_NODES = 120000;
 
-    // ---- quick solve (P2-9): F8 is the same search, also advanced in ~40ms slices ----------------
+    // ---- quick solve (P2-9): 计算 is the same search, also advanced in ~40ms slices ----------------
     // The blocking call froze the game for the whole 3-12s budget. Slicing does not change the
     // algorithm, the budget or the stop rules; it only lets the render thread breathe and lets the
     // panel show how many worlds have been reviewed.
@@ -252,13 +279,7 @@ public final class Gameplay {
     private static long parkedAt;
     /** m00448 (user m00796): stable digest of the board the last 计算 was pressed on. */
     private static String lastSolveDigest;
-    /**
-     * B223 (user m01156): the cache key whose PAUSED-SNAPSHOT answer was just shown. A snapshot that
-     * already walks the battle to its end is an answer and may be cached, but showing it twice in a
-     * row would make it impossible to search the same board again without first changing the board.
-     */
-    private static String cacheShownKey;
-    // B42: an autopilot replan is the SAME search as F8, not a 4 s guess. It runs in slices with the
+    // B42: an autopilot replan is the SAME search as 计算, not a 4 s guess. It runs in slices with the
     // full budget (A0) and is adopted when it finishes; the flags let finishQuick() word it right and
     // let the autopilot know a search is in flight (so it does not read "no plan" as "nothing found").
     private static boolean quickRestartRequested;
@@ -547,13 +568,13 @@ public final class Gameplay {
         Hud.set(lines());
     }
 
-    // ---- quick solve (P2-9): F8 in slices, same algorithm and budget -------------------------
+    // ---- quick solve (P2-9): 计算 in slices, same algorithm and budget -------------------------
 
     public static boolean quickSearching() {
         return quick != null;
     }
 
-    /** F8 while a quick search runs: stop it and keep the best line found so far. */
+    /** 计算 while a quick search runs: stop it and keep the best line found so far. */
     public static void stopQuickSolve() {
         if (quick == null) {
             return;
@@ -566,8 +587,497 @@ public final class Gameplay {
         Hud.set(lines());
     }
 
+    // ---- P9 (user m00005): 跳过 and the per-tier 切换 views ------------------------------------
+
     /**
-     * Start the F8 solve without blocking the frame.
+     * P9 (user m00711): can the 跳过 button do anything right now?
+     *
+     * <p>Two states count: a running job with a tier left, and a stopped job (nothing computing) where
+     * the press is REMEMBERED for the next 计算. The old version only accepted a live job, which is
+     * why the button went grey the moment the panel said 已停止 -- and why the press then did nothing.
+     */
+    public static boolean canSkipTier() {
+        if (quick != null) {
+            return quick.canSkipTier();
+        }
+        int tiers = Gameplay.tierCountNow();
+        if (tiers <= 1) {
+            return false;
+        }
+        int base = tierSkipBase >= 0 ? tierSkipBase : Gameplay.tierIndexNow();
+        if (base < 0) {
+            // D2 (m00711): a board with nothing computed yet may still be pre-ordered -- the press
+            // means "start the next search one tier further", so tier 0 is a valid base.
+            base = 0;
+        }
+        // 计算 may not be pressed from a screen (map, reward): the queued skip would evaporate.
+        return Gameplay.inFight() && base + tierSkipArmed + 1 < tiers;
+    }
+
+    /** P9 (m00711): how many 跳过 presses are waiting for the next 计算. */
+    public static int skipArmedCount() {
+        return tierSkipArmed;
+    }
+
+    /**
+     * P9: one 跳过 press.
+     *
+     * <p>Running job: give up this tier's remaining budget and start the next one NOW (the skipped
+     * tier keeps whatever it found, which becomes that tier's partial answer).
+     *
+     * <p>Nothing running: remember the press (m00711) -- 再次点跳到再下一档, and the next 计算 starts
+     * at that tier. It must not start the search by itself: the player asked for one thing at a time.
+     */
+    public static void skipTier() {
+        if (quick != null) {
+            Gameplay.skipRunningTier();
+            return;
+        }
+        int tiers = Gameplay.tierCountNow();
+        if (tiers <= 1) {
+            status = "本场只有一档（没有可用药水），没有可跳过的档位";
+            Hud.set(lines());
+            return;
+        }
+        int base = tierSkipBase >= 0 ? tierSkipBase : Gameplay.tierIndexNow();
+        if (base < 0) {
+            base = 0;
+        }
+        int target = base + tierSkipArmed + 1;
+        if (target >= tiers) {
+            status = "已经是最后一档（共 " + tiers + " 档），没有下一档可跳";
+            Hud.set(lines());
+            return;
+        }
+        // D4 (m00711): a skip on a parked tree drops it -- adopted later it would start from the old
+        // tier and silently ignore the pressed skips.
+        if (parked != null) {
+            Gameplay.releaseParked("a 跳过 press was queued for the next search");
+        }
+        tierSkipBase = base;
+        tierSkipArmed = target - base;
+        status = "已记下：下次「计算」从" + (target + 1) + "/" + tiers + " 档开始（当前没有在算，不会立即开始）";
+        Hud.set(lines());
+        Log.info("quick skip queued (m00711): base=" + base + " target=" + target + " tiers=" + tiers);
+    }
+
+    /** P9 (m00711): 跳过 while a job is running -- jump it and show the new tier's plan. */
+    private static void skipRunningTier() {
+        // D8 (m00711): a pinned view shows the tier being LEFT. Keeping it after a skip is exactly
+        // what read as "已经被跳过了却显示已经算完".
+        tierViewIdx = -1;
+        if (!quick.skipTier()) {
+            status = quick.tiers() <= 1
+                    ? "本场只有一档（没有可用药水），没有可跳过的档位"
+                    : "没有正在算的档位（可能刚算完一档），稍后再点一次";
+            Hud.set(lines());
+            return;
+        }
+        captureTierViews(quick);
+        Solver.Result best = quick.result();
+        if (best != null) {
+            Gameplay.showPlan(best);
+        }
+        status = "已跳到" + quick.tierText();
+        Hud.set(lines());
+        Log.info("quick skip: " + quick.tierText());
+        if (quick.finished()) {
+            // The ladder really ran out; finishQuick() takes over on the next frame.
+            tierSkipArmed = 0;
+            tierSkipBase = -1;
+        }
+    }
+
+    /**
+     * P9 (m00711, D1): apply the remembered skips to a job that was just built.
+     *
+     * <p>The tier ladder is built lazily (on the job's first slice), so without the priming advance the
+     * job cannot skip yet and the queued presses would sit there until the player pressed again.
+     * A press is only dropped when it actually advanced a tier (P1): if the ladder refuses, the rest
+     * stay armed for the next frame.
+     */
+    private static void applyArmedTierSkips(sts1solver.search.QuickSession job) {
+        if (job == null || tierSkipArmed <= 0) {
+            return;
+        }
+        job.advance(4L);
+        int guard = 0;
+        while (tierSkipArmed > 0 && guard++ < 64 && !job.finished() && job.canSkipTier()) {
+            if (!job.skipTier()) {
+                break;
+            }
+            --tierSkipArmed;
+            Log.info("quick skip: applied a queued press (m00711) -> " + job.tierText());
+        }
+        if (tierSkipArmed <= 0) {
+            tierSkipArmed = 0;
+            tierSkipBase = -1;
+        } else {
+            tierSkipBase = job.tierIndex();
+        }
+        if (!job.finished()) {
+            captureTierViews(job);
+        }
+    }
+
+    /** P9 (m00711): how many potion tiers this fight has right now (0 = not known yet). */
+    private static int tierCountNow() {
+        if (quick != null) {
+            return quick.tiers();
+        }
+        if (parked != null) {
+            return parked.tiers();
+        }
+        return tierViews == null ? 0 : tierViews.length;
+    }
+
+    /** P9 (m00711): the tier the last search stopped at (from the job, or from the saved views). */
+    private static int tierIndexNow() {
+        if (quick != null) {
+            return quick.tierIndex();
+        }
+        if (parked != null) {
+            return parked.tierIndex();
+        }
+        if (tierViews != null) {
+            for (int i = tierViews.length - 1; i >= 0; --i) {
+                if (tierViews[i].result != null || tierViews[i].done || tierViews[i].running) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    // ---- P9 (user m00711, D7): 重算 -------------------------------------------------------------
+
+    /** P9: 重算 is available whenever a fight is on and no search is running. */
+    public static boolean canRecompute() {
+        return quick == null && Gameplay.inFight();
+    }
+
+    /**
+     * P9 (m00711, D7): 重算 -- forget the cached answer for this board and search again.
+     *
+     * <p>「计算」 alone cannot do this: it continues a parked tree and otherwise replays the cache, so
+     * a half answer that somehow got stored would come back forever. This drops both first.
+     */
+    public static void recompute() {
+        if (quick != null) {
+            status = "正在计算中：等这一轮结束再重算";
+            Hud.set(lines());
+            return;
+        }
+        try {
+            String digest = Digest.ofCurrent();
+            String key = PlanCache.key(digest, AbstractDungeon.ascensionLevel,
+                    EscapePolicy.mode().label + "|" + PotionPolicy.cacheTag(),
+                    origin == null ? "?" : origin.describe());
+            PlanCache.remove(key);
+        } catch (Throwable t) {
+            Log.warn("recompute (m00711): could not drop the cached answer: " + t);
+        }
+        // The parked tree would win the resume branch and hand back the very answer being replaced.
+        Gameplay.releaseParked("重算");
+        tierSkipArmed = 0;
+        tierSkipBase = -1;
+        Log.info("recompute (m00711): dropped the cached answer for this board; searching again");
+        startQuickSolve();
+    }
+
+    // ---- P9 (user m00853): 复制计划 -------------------------------------------------------------
+
+    /** P9: is there a plan on screen to copy? */
+    public static boolean canCopyPlan() {
+        return plan != null && plan.plan != null && !plan.plan.isEmpty();
+    }
+
+    /** P9 (m00853): the 复制计划 button is showing its "已复制" flash right now. */
+    public static boolean copyFlashing() {
+        return copyFlashUntil > 0L && System.currentTimeMillis() < copyFlashUntil;
+    }
+
+    /**
+     * P9 (user m00853): put the plan on the clipboard as plain text (option B).
+     *
+     * <p>Built from the same rows the panel draws ({@link #route()}), so the copied text can never
+     * disagree with the screen. A headless/failed clipboard falls back to a file next to solver.log
+     * and the status line carries the path.
+     */
+    public static void copyPlan() {
+        Solver.Result shown = plan;
+        if (shown == null || shown.plan == null || shown.plan.isEmpty()) {
+            status = "还没有计划可复制：先点「计算」";
+            Hud.set(lines());
+            return;
+        }
+        String note = sts1solver.search.PlanClipboard.put(Gameplay.planClipboardText(shown));
+        status = note;
+        copyFlashUntil = System.currentTimeMillis() + 1500L;
+        Hud.set(lines());
+        Log.info("copy plan (m00853): " + note + " steps=" + shown.plan.size());
+    }
+
+    /** P9 (m00853): the text 复制计划 puts on the clipboard (header + the panel's own route rows). */
+    private static String planClipboardText(Solver.Result r) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("【STS1 战斗求解器】");
+        try {
+            sb.append("A").append(AbstractDungeon.ascensionLevel).append(" · ");
+            sb.append(AbstractDungeon.player == null ? "?" : AbstractDungeon.player.name);
+            sb.append(" · 第 ").append(AbstractDungeon.floorNum).append(" 层 · 第 ")
+                    .append(GameActionManager.turn).append(" 回合");
+        } catch (Throwable t) {
+            sb.append("（局面不可读）");
+        }
+        sb.append('\n');
+        sb.append("敌人: ").append(Gameplay.enemyLine()).append('\n');
+        sb.append("我方: ").append(Gameplay.playerLine()).append('\n');
+        sb.append("药水: ").append(Gameplay.beltLine()).append('\n');
+        sb.append("药水档: ").append(Gameplay.tierLine()).append('\n');
+        sb.append("结论: ").append(sts1solver.search.PlanText.headline(r)).append('\n');
+        sb.append("耗时: ").append(String.format(java.util.Locale.ROOT, "%.1fs", r.millis / 1000.0))
+                .append(" · 节点 ").append(r.nodes)
+                .append(" · ").append(r.terminal ? "已算完" : "未算完（当前最优）").append('\n');
+        sb.append("计划：\n");
+        sb.append(sts1solver.search.PlanClipboard.routeText(route, step));
+        sb.append("— sts1-engine-solver · ")
+                .append(new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.ROOT)
+                        .format(new java.util.Date()));
+        return sb.toString();
+    }
+
+    private static String enemyLine() {
+        try {
+            if (AbstractDungeon.getCurrRoom() == null || AbstractDungeon.getCurrRoom().monsters == null) {
+                return "（无）";
+            }
+            StringBuilder sb = new StringBuilder();
+            ArrayList<AbstractMonster> list = AbstractDungeon.getCurrRoom().monsters.monsters;
+            for (int i = 0; i < list.size(); ++i) {
+                AbstractMonster m = list.get(i);
+                if (m == null || m.isDeadOrEscaped()) {
+                    continue;
+                }
+                if (sb.length() > 0) {
+                    sb.append(" / ");
+                }
+                sb.append(m.name).append(' ').append(m.currentHealth).append('/').append(m.maxHealth);
+                if (m.currentBlock > 0) {
+                    sb.append(" 格挡").append(m.currentBlock);
+                }
+            }
+            return sb.length() == 0 ? "（无）" : sb.toString();
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    private static String playerLine() {
+        try {
+            if (AbstractDungeon.player == null) {
+                return "?";
+            }
+            return "HP " + AbstractDungeon.player.currentHealth + "/" + AbstractDungeon.player.maxHealth
+                    + "  能量 " + AbstractDungeon.player.energy.energy
+                    + "  格挡 " + AbstractDungeon.player.currentBlock
+                    + "  手牌 " + AbstractDungeon.player.hand.size();
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    private static String beltLine() {
+        try {
+            if (AbstractDungeon.player == null || AbstractDungeon.player.potions == null
+                    || AbstractDungeon.player.potions.isEmpty()) {
+                return "（空）";
+            }
+            StringBuilder sb = new StringBuilder();
+            ArrayList list = AbstractDungeon.player.potions;
+            for (int i = 0; i < list.size(); ++i) {
+                if (i > 0) {
+                    sb.append(" / ");
+                }
+                Object o = list.get(i);
+                if (o == null || o instanceof com.megacrit.cardcrawl.potions.PotionSlot) {
+                    sb.append("（空）");
+                } else {
+                    sb.append(((AbstractPotion) o).name);
+                }
+            }
+            return sb.toString();
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    private static String tierLine() {
+        String tier = quick != null ? quick.tierText() : "";
+        if (tier.isEmpty()) {
+            if (tierViews != null && tierViews.length > 1) {
+                // B227: the tier table came back from a cached run (a save-scum), so say where it is
+                // from instead of claiming nothing was computed.
+                return "药水档 " + tierViews.length + " 档（SL 前缓存）"
+                        + (tierViewIdx >= 0 ? " · 视图 第 " + (tierViewIdx + 1) + " 档" : " · 视图 智能");
+            }
+            return tierViewIdx >= 0 ? "第 " + (tierViewIdx + 1) + " 档（视图）" : "（未计算）";
+        }
+        return tier + (tierViewIdx >= 0 ? " · 视图 第 " + (tierViewIdx + 1) + " 档" : " · 视图 智能");
+    }
+
+    /** P9: copy the job's per-tier answers into the panel table (cheap: one pointer per tier). */
+    private static void captureTierViews(sts1solver.search.QuickSession job) {
+        if (job == null) {
+            return;
+        }
+        int n = job.tiers();
+        if (n <= 1) {
+            // One tier means there is nothing to switch between (a fight with no usable potion):
+            // the 切换 button stays greyed rather than offering a single meaningless view.
+            tierViews = null;
+            tierViewIdx = -1;
+            return;
+        }
+        if (tierViews == null || tierViews.length != n) {
+            tierViews = new TierView[n];
+            for (int i = 0; i < n; i++) {
+                tierViews[i] = new TierView();
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            TierView v = tierViews[i];
+            // The job already keeps the best line per tier (PotionTieredSession.mergeTier), and
+            // Solver.better is package-private there, so mirroring is enough.
+            Solver.Result r = job.tierResult(i);
+            if (r != null) {
+                v.result = r;
+            }
+            v.done = job.tierConverged(i);
+            v.running = job.tierRunning(i);
+            v.skipped = job.tierSkipped(i);
+        }
+    }
+
+    /**
+     * B227 (user m01039): a line that walked the battle to its end is an answer -- won or lost. A line
+     * the search cut off mid-fight is not, no matter how good its partial numbers look.
+     */
+    private static boolean answerable(Solver.Result r) {
+        return r != null && r.plan != null && !r.plan.isEmpty() && (r.win || r.lineFinished);
+    }
+
+    /**
+     * B227: rebuild the 切换 table from a cached run. `smart` may be null (only some tiers produced a
+     * complete line), which is why the panel says so instead of showing an empty 智能 answer.
+     */
+    private static void restoreTierViews(PlanCache.Run run) {
+        if (run == null || run.tierCount() <= 1) {
+            // One tier means there is nothing to switch between, same rule as captureTierViews.
+            tierViews = null;
+            tierViewIdx = -1;
+            return;
+        }
+        int n = run.tierCount();
+        tierViews = new TierView[n];
+        for (int i = 0; i < n; i++) {
+            TierView v = new TierView();
+            v.result = run.tier(i);
+            v.done = run.done(i);
+            v.skipped = run.skipped(i);
+            tierViews[i] = v;
+        }
+        tierViewIdx = -1;
+    }
+
+    /** P9: a new fight (or a new search) starts with no per-tier answers. */
+    private static void clearTierViews() {
+        tierViews = null;
+        tierViewIdx = -1;
+        smartPlan = null;
+    }
+
+    public static boolean hasTierViews() {
+        return tierViews != null && tierViews.length > 0;
+    }
+
+    /** P9: 切换 -- 智能 -> 第1档 -> ... -> 第n档 -> 智能. */
+    public static void cycleTierView() {
+        if (!hasTierViews() || deep != null) {
+            return;
+        }
+        int next = tierViewIdx + 1;
+        if (next >= tierViews.length) {
+            next = -1;
+        }
+        showTierView(next);
+    }
+
+    /**
+     * P9 (user m00273 #1): show one tier's answer. A tier with no exact-count line has NO answer --
+     * a line that drank fewer potions belongs to a lower tier and is shown there, never relabelled.
+     */
+    public static void showTierView(int idx) {
+        if (!hasTierViews() || deep != null) {
+            return;
+        }
+        if (idx < -1 || idx >= tierViews.length) {
+            idx = -1;
+        }
+        tierViewIdx = idx;
+        if (idx < 0) {
+            // m00500 (user m00500 #3): the panel draws the CACHED Hud list, not a fresh lines() call,
+            // so a view switch that only set status left the old tier's headline on screen ("切回智能
+            // 还显示第三档"). Every branch of this method has to republish.
+            showPlan(smartPlan);
+            status = smartPlan == null ? "智能：还没有结果" : sts1solver.search.PlanText.headline(smartPlan);
+            Hud.set(lines());
+            return;
+        }
+        TierView v = tierViews[idx];
+        showPlan(v.result);
+        if (v.result == null) {
+            if (autopilot) {
+                autopilot = false;
+            }
+            status = "第" + (idx + 1) + "档（" + idx + " 瓶）：无结果"
+                    + (v.skipped ? "（已跳过，未计算）" : "");
+        } else if (!v.done) {
+            // m00500 (user m00500 #2): a paused tier's partial line may use FEWER potions than the tier
+            // allows (the search prefers fewer), so say how many it actually drinks instead of letting
+            // "第 2 档（1 瓶）" look like a 0-potion plan.
+            status = sts1solver.search.PlanText.headline(v.result) + "　（第" + (idx + 1) + " 档 · 未算完，当前最优"
+                    + (v.result.potionsUsed == idx ? "" : "：用药水 " + v.result.potionsUsed + " 瓶") + "）";
+        } else {
+            status = sts1solver.search.PlanText.headline(v.result) + "　（第" + (idx + 1) + " 档）";
+        }
+        Hud.set(lines());
+    }
+
+    public static String tierViewLabel() {
+        if (!hasTierViews() || tierViewIdx < 0) {
+            return "切换: 智能";
+        }
+        return "切换: 第" + (tierViewIdx + 1) + "档";
+    }
+
+    /**
+     * P9: the one place a Result becomes the panel's plan. finishQuick() and the 切换 button both use
+     * it, so a swapped-in answer resets the step cursor exactly like a freshly finished search.
+     */
+    private static void showPlan(Solver.Result r) {
+        riskNote = "";
+        plan = r;
+        planBuiltAt = now();
+        step = 0;
+        drift = 0;
+        lastRisk = null;
+        lethalConfirmed = false;
+        Gameplay.syncMarkers();
+    }
+
+    /**
+     * Start the 计算 solve without blocking the frame.
      *
      * <p>This is the same preparation, budget and algorithm as {@link #solveLive()}; the only
      * difference is pacing: the search is a {@link sts1solver.search.QuickSession} advanced by
@@ -651,12 +1161,61 @@ public final class Gameplay {
             return;
         }
         Log.info("parked search released (m00448): " + why);
+        // P9 (m00711, D4): a queued 跳过 belongs to the search it was pressed against. The board moved,
+        // the fight ended or the policy changed -- the queued press must not silently move a new job.
+        tierSkipArmed = 0;
+        tierSkipBase = -1;
         parked = null;
         parkedDigest = null;
         parkedPlayer = null;
         parkedStamp = null;
         parkedPolicy = null;
         parkedAt = 0L;
+    }
+
+    /**
+     * m00448/m00500: adopt the parked tree on the same board and run it again.
+     *
+     * @param extraMs budget added to the resumed round; 0 means "carry on with what this job has left",
+     *                which is what a 跳过 of a paused job needs (the skipped tier's unspent time is the
+     *                only slack --- 跳过 must not cost a whole new budget round)
+     * @return true when the parked job is now {@link #quick}; false leaves {@code parked} untouched
+     */
+    private static boolean resumeParkedJob(long extraMs) {
+        sts1solver.search.QuickSession job = parked;
+        if (job == null) {
+            return false;
+        }
+        String digest = Digest.ofCurrent();
+        if (!Gameplay.canResumeParked(digest)) {
+            return false;
+        }
+        RenderState.Snap render = RenderState.capture();
+        ViewState view = ViewState.capture();
+        if (!job.resume(extraMs)) {
+            Log.warn("parked job refused to resume (m00500)");
+            return false;
+        }
+        parked = null;
+        parkedDigest = null;
+        parkedPlayer = null;
+        parkedStamp = null;
+        parkedPolicy = null;
+        parkedAt = 0L;
+        quick = job;
+        quickCacheKey = PlanCache.key(digest, AbstractDungeon.ascensionLevel,
+                EscapePolicy.mode().label + "|" + PotionPolicy.cacheTag(),
+                origin == null ? "?" : origin.describe());
+        quickBefore = digest;
+        Gameplay.beginSearchAudit(render);
+        quickView = view;
+        // The job's own clock excludes the idle span (resume() hands it back), so the panel's
+        // "已用 Ns" keeps counting the search, not the wall clock.
+        quickStartedAt = now() - job.elapsedMs();
+        sts1solver.search.Solver.resetSlowSteps();
+        Gameplay.clearPreview();
+        Hud.markStep(-1, -1, false);
+        return true;
     }
 
     // ---- m00448 (user m00448 #2): the per-slot potion menu -----------------------------------
@@ -743,7 +1302,7 @@ public final class Gameplay {
     }
 
     /**
-     * One solve, two callers: the 计算 button (F8) and 自动出牌 (B51).
+     * One solve, two callers: the 计算 button (计算) and 自动出牌 (B51).
      *
      * @param armAutoplay the press came from 自动出牌: play the line the moment it is adopted
      */
@@ -758,7 +1317,7 @@ public final class Gameplay {
             return;
         }
         if (quick != null) {
-            // B42: a replan search (or an older F8 solve) is in flight. Stop it, and once it has wound
+            // B42: a replan search (or an older 计算 solve) is in flight. Stop it, and once it has wound
             // down start the solve the player actually asked for: one press must mean one answer.
             quickRestartRequested = true;
             stopQuickSolve();
@@ -775,6 +1334,8 @@ public final class Gameplay {
         lethalConfirmed = false;
         lastRisk = null;
         Hud.demoOff();
+        // P9: a fresh search has no per-tier answers yet; stale ones from another fight must not show.
+        Gameplay.clearTierViews();
         World.forceRestore();
         origin = ContentOrigin.inspect();
         Log.info("content: " + origin.describe());
@@ -810,33 +1371,17 @@ public final class Gameplay {
         // m00448 (user m00448 #1): a stopped job on the SAME board is continued, not re-searched --
         // and it is checked before the cache, so a stop snapshot can never come back as "缓存命中".
         if (Gameplay.canResumeParked(digest)) {
-            sts1solver.search.QuickSession job = parked;
-            parked = null;
-            parkedDigest = null;
-            parkedPlayer = null;
-            parkedStamp = null;
-            parkedAt = 0L;
             long extra = quickBudget();
             // m00448: also clear the stale end-turn note from the previous round.
-            if (job.resume(extra)) {
-                quick = job;
-                quickCacheKey = PlanCache.key(digest, AbstractDungeon.ascensionLevel,
-                        EscapePolicy.mode().label + "|" + PotionPolicy.cacheTag(),
-                        origin == null ? "?" : origin.describe());
-                quickBefore = digest;
-                Gameplay.beginSearchAudit(render);
-                quickView = view;
-                // The job's own clock excludes the idle span (resume() hands it back), so the panel's
-                // "已用 Ns" keeps counting the search, not the wall clock.
-                quickStartedAt = now() - job.elapsedMs();
-                sts1solver.search.Solver.resetSlowSteps();
-                Gameplay.clearPreview();
-                Hud.markStep(-1, -1, false);
-                status = "继续计算中…（第 " + job.resumeCount() + " 轮，本轮 +"
+            if (resumeParkedJob(extra)) {
+                // P9 (m00711): presses taken while the job was stopped are applied here -- the player
+                // pressed 计算 to move on, so this is the moment the queued tier is entered.
+                Gameplay.applyArmedTierSkips(quick);
+                status = "继续计算中…（第 " + quick.resumeCount() + " 轮，本轮 +"
                         + (extra / 1000) + "s）";
                 Hud.set(lines());
-                Log.info("quick search: RESUMED (m00448) round=" + job.resumeCount()
-                        + " +" + extra + "ms elapsed=" + job.elapsedMs() + "ms");
+                Log.info("quick search: RESUMED (m00448) round=" + quick.resumeCount()
+                        + " +" + extra + "ms elapsed=" + quick.elapsedMs() + "ms");
                 return;
             }
             Log.warn("quick search: the parked job refused to resume; starting a new search");
@@ -864,50 +1409,54 @@ public final class Gameplay {
         }
         lastSolveDigest = stableNow;
         String cacheKey = PlanCache.key(digest, AbstractDungeon.ascensionLevel, EscapePolicy.mode().label + "|" + PotionPolicy.cacheTag(), origin == null ? "?" : origin.describe());
-        // B223 (user m01156/m01260): a snapshot that already reached the end of the fight is cached
-        // by finishQuick, so a save-scum gets it back. It is shown ONCE only -- the next press on the
-        // same board searches again, otherwise the board could never be re-solved without moving it.
-        boolean shownOnce = false;
-        if (cacheKey.equals(cacheShownKey)) {
-            Solver.Result again = PlanCache.peek(cacheKey);
-            shownOnce = again != null && again.pausedSnapshot;
-            cacheShownKey = null;
-            if (shownOnce) {
-                // Consume it: the answer was already displayed, so this press must search again.
-                PlanCache.remove(cacheKey);
-                Log.info("plan cache (B223): the snapshot answer was already shown for this board; consumed it and searching again");
-            }
+        // B227 (user m01039/m01077): a save-scum gets back the tier table the run had -- on every
+        // press for as long as the player does not ask for a new search. 重算 removes the entry, and a
+        // SECOND 计算 on the same board consumes it (that press is the recompute request). A save-scum
+        // installs a NEW AbstractPlayer, so shownFor no longer matches and the same pre-SL answer is
+        // shown again instead of being mistaken for "already seen".
+        PlanCache.Run run = PlanCache.takeRun(cacheKey);
+        boolean shownOnce = run != null && run.snapshot && run.shownFor != null
+                && run.shownFor.get() == AbstractDungeon.player;
+        if (shownOnce) {
+            PlanCache.remove(cacheKey);
+            Log.info("plan cache (B227): the snapshot was already shown on this board; consumed it and searching again");
+            run = null;
         }
-        Solver.Result cached = PlanCache.get(cacheKey);
-        if (cached != null && cached.forcedUnsatisfied) {
+        if (tierSkipArmed > 0) {
+            // P9 (m00711): the player queued a 跳过 -- a cached answer for the tier the search is
+            // leaving would silently ignore the press, so this 计算 searches instead of replaying it.
+            Log.info("plan cache: not consulted, " + tierSkipArmed + " queued 跳过 press(es) start a new search (m00711)");
+            run = null;
+        }
+        if (run != null && run.smart != null && run.smart.forcedUnsatisfied) {
             // m00448: an entry stored before a FORCE directive existed cannot satisfy it now.
-            cached = null;
+            run = null;
         }
-        if (cached != null && !Gameplay.cacheFits(cached)) {
+        if (run != null && run.smart != null && !Gameplay.cacheFits(run.smart, run.snapshot)) {
             Log.warn("plan cache: hit rejected, does not fit the live hand | digest=" + digest);
-            cached = null;
+            run = null;
         }
-        Log.info("plan cache (B223): lookup digest=" + Integer.toHexString(stableNow.hashCode())
+        Log.info("plan cache (B227): lookup digest=" + Integer.toHexString(stableNow.hashCode())
                 + " boardMoved=" + boardMoved + " entries=" + PlanCache.size()
-                + " shownOnce=" + shownOnce + " accepted=" + (cached != null));
-        if (cached != null) {
-            plan = cached;
-            planBuiltAt = now();
-            step = 0;
-            drift = 0;
-            lastRisk = null;
-            lethalConfirmed = false;
-            Gameplay.syncMarkers();
-            if (cached.pausedSnapshot) {
-                // B223: a snapshot answer is shown once; the next press searches the same board.
-                cacheShownKey = cacheKey;
-                status = "\u7f13\u5b58\u547d\u4e2d\uff08SL \u524d\u7684\u5feb\u7167\u7b54\u6848\uff0c\u672a\u91cd\u65b0\u641c\u7d22\uff09\u00b7 \u518d\u70b9\u300c\u8ba1\u7b97\u300d\u91cd\u65b0\u641c\u7d22";
+                + " shownOnce=" + shownOnce + " accepted=" + (run != null));
+        if (run != null) {
+            Gameplay.restoreTierViews(run);
+            smartPlan = run.smart;
+            showPlan(run.smart);
+            if (run.snapshot) {
+                run.shownFor = new java.lang.ref.WeakReference<Object>(AbstractDungeon.player);
+                status = (run.smart == null
+                        ? "SL 前的分档结果：智能没有完整解，点「切换」看各档"
+                        : "SL 前的分档结果（智能 = 已算完各档的最优，未重新搜索）")
+                        + " · 再点「计算」重算";
             } else {
-                status = "\u7f13\u5b58\u547d\u4e2d\uff08\u672a\u91cd\u65b0\u641c\u7d22\uff09";
+                status = "缓存命中（未重新搜索）";
             }
             Hud.set(Gameplay.lines());
-            Log.info("solve: cache hit, steps=" + cached.plan.size() + " snapshot=" + cached.pausedSnapshot + " ascension=" + AbstractDungeon.ascensionLevel + " | digest=" + digest);
-            if (autoplayArmed) {
+            Log.info("solve: cache hit, steps=" + (run.smart == null ? 0 : run.smart.plan.size())
+                    + " snapshot=" + run.snapshot + " tiers=" + run.tierCount()
+                    + " ascension=" + AbstractDungeon.ascensionLevel + " | digest=" + digest);
+            if (autoplayArmed && run.smart != null && run.smart.planVerified) {
                 Gameplay.beginAutoplay(autoplayReason == null ? "自动出牌" : autoplayReason);
             }
             return;
@@ -923,6 +1472,9 @@ public final class Gameplay {
             quickStartedAt = now();
             sts1solver.search.Solver.resetSlowSteps(); // B170
             quick = new sts1solver.search.QuickSession(liveRoot, budgetMs, expensive);
+            // P9 (m00711): the queued skips are applied to the brand-new job (the ladder is built by
+            // the priming advance inside) so the search really starts at the tier the player chose.
+            Gameplay.applyArmedTierSkips(quick);
             Gameplay.clearPreview();
             // B48: the mark names the card of the PREVIOUS plan. It must not survive into a search
             // whose result may point somewhere else entirely.
@@ -948,7 +1500,7 @@ public final class Gameplay {
      * <p>A0: the budget ladder (3s / 5s / 8s / 12s) is gone. The player asked for "use the whole
      * budget by default, ten minutes is fine as long as it is really computing", so 计算 spends the
      * whole budget and there is no second, deeper button any more (B43). What used to be 加深 now
-     * only survives as the Shift+F8 hotkey, see {@link #deepened(long)}.
+     * only survives as the deep search hotkey, see {@link #deepened(long)}.
      */
     private static long quickBudget() {
         long budget = deepBudgetMs();
@@ -973,7 +1525,7 @@ public final class Gameplay {
     }
 
     /**
-     * The Shift+F8 deep search runs the same search with twice the budget (capped by DeepBudget).
+     * The deep search deep search runs the same search with twice the budget (capped by DeepBudget).
      *
      * <p>This is the leftover of the old 加深 tier: the button is gone (B43) and nothing on the panel
      * says "twice", so the only caller is {@link #startDeepSearch()}. It is kept because the hotkey
@@ -990,7 +1542,7 @@ public final class Gameplay {
         return Math.max(sts1solver.ui.DeepBudget.MIN_SECONDS * 1000L, Math.min(cap, doubled));
     }
 
-    /** Same narrow-deep rule as the blocking F8 path (P2-2d). */
+    /** Same narrow-deep rule as the blocking 计算 path (P2-2d). */
     private static boolean quickNarrowDeep() {
         boolean bossRoom = AbstractDungeon.getCurrRoom() instanceof com.megacrit.cardcrawl.rooms.MonsterRoomBoss;
         int bossHp = 0;
@@ -1030,6 +1582,7 @@ public final class Gameplay {
             quick = null;
             Gameplay.releaseParked("the fight ended");
             Gameplay.clearPreview();
+            Gameplay.clearTierViews();
             status = "战斗已结束，计算取消";
             Hud.set(lines());
             return;
@@ -1043,6 +1596,7 @@ public final class Gameplay {
             World.forceRestore();
             quick = null;
             Gameplay.clearPreview();
+            Gameplay.clearTierViews();
             status = "计算失败: " + t;
             Log.error("quick search failed", t);
             Hud.set(lines());
@@ -1070,14 +1624,18 @@ public final class Gameplay {
             // status line as well as the panel, so the player sees the tier move without opening it.
             String hint = quick.potionHint();
             hint = hint.isEmpty() ? "" : " \u00b7 " + hint;
+            // P9 (user m00005): which potion tier is running, and how many were skipped to get here.
+            String tier = quick.tierText();
+            tier = tier.isEmpty() ? "" : " \u00b7 " + tier;
+            captureTierViews(quick);
             if (sts1solver.ui.DeepBudget.unlimited(cap)) {
                 // No percentage without a denominator (P2-12): the moving worldline count is the
                 // "it is still working" signal the player asked for.
-                status = "计算中 · " + worldlineText(quick) + hint
+                status = "计算中 · " + worldlineText(quick) + tier + hint
                         + " · 已用 " + (elapsed / 1000) + "s（不限）";
             } else {
                 int pct = (int)Math.min(95L, elapsed * 100L / cap);
-                status = "计算中 " + pct + "% · " + worldlineText(quick) + hint;
+                status = "计算中 " + pct + "% · " + worldlineText(quick) + tier + hint;
             }
             phaseStart = System.nanoTime();
             Hud.set(lines());
@@ -1470,6 +2028,9 @@ public final class Gameplay {
         // m00448 (user m00448 #1): a paused job still hands out its best COMPLETE line (the old stop
         // behaviour), but the tree stays alive so the next 计算 continues it.
         boolean wasPaused = job != null && job.paused();
+        // P9 (m00711): why the ladder ended ("tiers"/"proven" = the search finished its work,
+        // "skipped" = the player jumped over the rest, "" = a job that was cut short).
+        String endWhy = job == null ? "" : job.endWhy();
         long grantedMs = job == null ? 0L : job.extraGrantedMs();
         long elapsed = now() - quickStartedAt;
         String before = quickBefore;
@@ -1477,6 +2038,8 @@ public final class Gameplay {
         String skelBefore = quickSkelBefore;
         ViewState viewBefore = quickView;
         String key = quickCacheKey;
+        // P9: the per-tier answers survive the job itself (that is what the 切换 button shows).
+        captureTierViews(job);
         quick = null;
         quickBefore = null;
         quickRenderBefore = null;
@@ -1571,32 +2134,48 @@ public final class Gameplay {
         String replanReason = quickReason;
         quickIsReplan = false;
         quickReason = null;
-        // m00448: only a CONVERGED answer is cached (user m00448 #5). A pause snapshot is not final --
-        // caching it is exactly what made a second 计算 press return "缓存命中" instead of continuing.
-        // B223 (user m01156/m01260): "没算完" means the LINE has not finished the fight. A snapshot
-        // whose line walked to the end (win or death, Result.lineFinished) IS an answer -- and the only
-        // one a save-scum can get back, since the parked tree pins the player object and is released.
-        // It is cached flagged as a snapshot, so startQuickSolve shows it once and then searches again.
-        boolean snapshotAnswer = wasPaused && (r.lineFinished || r.win);
-        if (key != null && (!wasPaused || snapshotAnswer)) {
-            if (wasPaused) {
-                r.pausedSnapshot = true;
-            } else {
-                r.pausedSnapshot = false;
-            }
-            PlanCache.put(key, r);
-            Log.info("plan cache (B223): stored " + (wasPaused ? "a snapshot whose line ends the fight" : "a converged answer")
-                    + " steps=" + r.plan.size() + " win=" + r.win);
+        // B227 (user m01039): "半截答案" is a WORLD LINE that never reached the end of the fight. The
+        // ladder having budget left, being stopped or being skipped says nothing about a line that
+        // already won (or already died) -- that line stays an answer, and a save-scum is entitled to
+        // the tier table it had. So cache by LINE completeness, not by "terminal":
+        //   final    (the ladder finished)  -- kept; hits for as long as the position lasts
+        //   snapshot (stopped/skipped)      -- shown once per player object, the next 计算 recomputes
+        // A run with no complete line at all is the half answer and is not stored (B226's mistake was
+        // treating "the ladder was stopped" itself as a half answer).
+        int tierN = tierViews == null ? 0 : tierViews.length;
+        Solver.Result[] tierRs = new Solver.Result[tierN];
+        boolean[] tierDone = new boolean[tierN];
+        boolean[] tierSkipped = new boolean[tierN];
+        for (int i = 0; i < tierN; i++) {
+            TierView v = tierViews[i];
+            tierRs[i] = answerable(v.result) && Gameplay.cacheFits(v.result, true) ? v.result : null;
+            tierDone[i] = v.done;
+            tierSkipped[i] = v.skipped;
         }
-        riskNote = "";
-        plan = r;
-        planBuiltAt = now();
-        step = 0;
-        drift = 0;
-        lastRisk = null;
-        lethalConfirmed = false;
-        Gameplay.syncMarkers();
-        if (!r.win && !r.escaped && ("time".equals(r.reason) || "nodes".equals(r.reason))) {
+        Solver.Result best = answerable(r) ? r : Solver.bestOf(tierRs);
+        if (key != null && !wasPaused && r.terminal && best != null) {
+            r.pausedSnapshot = false;
+            PlanCache.putRun(key, new PlanCache.Run(best, tierRs, tierDone, tierSkipped, false));
+            Log.info("plan cache (B227): stored the ladder's final answer why=" + endWhy
+                    + " steps=" + (best == null ? 0 : best.plan.size()) + " tiers=" + tierN);
+        } else if (key != null && best != null) {
+            PlanCache.putRun(key, new PlanCache.Run(best, tierRs, tierDone, tierSkipped, true));
+            Log.info("plan cache (B227): stored a tier snapshot why=" + endWhy
+                    + " steps=" + best.plan.size() + " tiers=" + tierN);
+        } else if (key != null) {
+            Log.info("plan cache (B227): not stored -- no complete line why=" + endWhy);
+        }
+        smartPlan = r;
+        // P9: a tier the player pinned wins over 智能 -- the view must not jump back on its own.
+        if (tierViewIdx < 0) {
+            showPlan(r);
+        }
+        if ("skipped".equals(endWhy)) {
+            // P9 (m00711, D6): the player skipped the rest of the ladder. Say exactly what this line
+            // is -- the best of what WAS searched -- instead of letting it read as a finished answer.
+            status = sts1solver.search.PlanText.headline(r)
+                    + "　（药水档已全部跳过：这是已算部分的最优，未算完；点「计算」重新搜索）";
+        } else if (!r.win && !r.escaped && ("time".equals(r.reason) || "nodes".equals(r.reason))) {
             status = "预算用尽，未算到胜利；可点「计算」再给一轮预算";
         } else if (!r.win && !r.escaped && sts1solver.search.Solver.deferredPhaseCapped()) {
             // B59: the parked-candidate pass was cut short on purpose -- say so instead of showing a
@@ -1614,6 +2193,7 @@ public final class Gameplay {
             autoplayArmed = false;
             autopilot = false;
             plan = null;
+            smartPlan = null;
             Gameplay.clearPreview();
             status = "按当前强制药水设置无解：搜到的线没有喝 " + PotionPolicy.mustUse();
             Hud.set(lines());
@@ -1622,16 +2202,12 @@ public final class Gameplay {
             return;
         }
         if (wasPaused) {
-            // The snapshot is a display answer, not a final one: keep saying so next to the headline.
-            if (snapshotAnswer) {
-                // B223: this line did finish the fight, so it is a real answer (cached, shown once).
-                status = sts1solver.search.PlanText.headline(r)
-                        + "　（快照：这条线已打到战斗结束 · 已缓存，SL 后只显示一次 · 再点「计算」继续加深）";
-            } else {
-                status = sts1solver.search.PlanText.headline(r)
-                        + "　（未算完，已保留现场 · 点「计算」继续，再给一轮预算"
-                        + (grantedMs > 0L ? "，此前已 +" + (grantedMs / 1000) + "s" : "") + "）";
-            }
+            // P9 (m00711, D1): a paused job is a display answer and is never cached any more -- even
+            // a line that walked to the end of the fight. Saying "已缓存" here would promise a save-scum
+            // the answer that this build deliberately does not store (B226).
+            status = sts1solver.search.PlanText.headline(r)
+                    + "　（未算完，已保留现场 · 点「计算」继续，再给一轮预算"
+                    + (grantedMs > 0L ? "，此前已 +" + (grantedMs / 1000) + "s" : "") + "）";
         }
         if (wasReplan) {
             exhaustedReplans = 0;
@@ -1787,7 +2363,7 @@ public final class Gameplay {
                 tickDeep();
                 return;
             }
-            // P2-9: the F8 solve advances here instead of freezing the frame.
+            // P2-9: the 计算 solve advances here instead of freezing the frame.
             if (quick != null) {
                 tickQuick();
                 return;
@@ -1858,6 +2434,11 @@ public final class Gameplay {
                                 + (plan == null ? "no plan" : step + "/" + plan.plan.size() + " steps, status " + status) + ")");
                     } else {
                         plan = null;
+                        // P9: a new fight has no per-tier answers; the old fight's must not be shown.
+                        Gameplay.clearTierViews();
+                        // P9 (m00711, D4): nor do the 跳过 presses queued against the old fight.
+                        tierSkipArmed = 0;
+                        tierSkipBase = -1;
                         step = 0;
                         stepTarget = -1;
                         status = "idle";
@@ -2068,7 +2649,7 @@ public final class Gameplay {
         // that belongs to a fight nobody has looked at yet. The player presses 计算 on the second
         // boss and gets a plan of its own, exactly like every other fight.
         if (BossSplit.reached()) {
-            Gameplay.stopAutopilot("\u53cc BOSS\uff1a\u7b2c\u4e00\u53ea\u5df2\u51fb\u6740\uff0c\u7b49\u7b2c\u4e8c\u53ea\u4e0a\u573a\u540e\u70b9\u300c\u8ba1\u7b97\u300d");
+            Gameplay.stopAutopilot("\u53cc BOSS\uff1a\u7b2c\u4e00\u53ea\u5df2\u51fb\u6740\uff0c\u7b49\u7b2c\u4e8c\u53ea\u4e0a\u573a\u540e\u70b9\u300c计算\u300d");
             return;
         }
         // Idle frames while the engine resolves an action are NOT failures. Counting them as such
@@ -2308,7 +2889,7 @@ public final class Gameplay {
         idleFrames = 0;
         idleSinceMs = 0L;
         roomSeen = null;
-        status = "\u65b0\u5bf9\u5c40/\u8bfb\u6863\uff1a\u6c42\u89e3\u5668\u5df2\u6e05\u7a7a\uff08\u70b9\u300c\u8ba1\u7b97\u300d\u91cd\u7b97\uff09";
+        status = "\u65b0\u5bf9\u5c40/\u8bfb\u6863\uff1a\u6c42\u89e3\u5668\u5df2\u6e05\u7a7a\uff08\u70b9\u300c计算\u300d\u91cd\u7b97\uff09";
         Hud.set(null);
         Hud.markStep(-1, -1, false);
     }
@@ -2794,7 +3375,7 @@ public final class Gameplay {
         // B42 (user m12219): this used to be a BLOCKING 4 second search. On a board that needed a little
         // more work the search hit its TIME limit and handed back the longest survival line, which the
         // autopilot then played turn after turn -- in a fight the player knew was winnable. A replan is
-        // a real search: the same budget and the same slicing as F8 (A0), and the autopilot waits for it
+        // a real search: the same budget and the same slicing as 计算 (A0), and the autopilot waits for it
         // instead of guessing from four seconds.
         autopilot = resumeAutopilot;
         if (!Gameplay.startReplanSearch(reason, cacheKey)) {
@@ -2850,12 +3431,12 @@ public final class Gameplay {
         }
     }
 
-    /** Budget the next solve (or replan) will use; the gate checks a replan uses the same number as F8. */
+    /** Budget the next solve (or replan) will use; the gate checks a replan uses the same number as 计算. */
     public static long solveBudgetForTest() {
         return quickBudget();
     }
 
-    /** True while an autopilot replan (not an F8 solve) is the search in flight (B42). */
+    /** True while an autopilot replan (not an 计算 solve) is the search in flight (B42). */
     public static boolean replanSearching() {
         return quick != null && quickIsReplan;
     }
@@ -2966,7 +3547,12 @@ public final class Gameplay {
                     found = widePass;
                 }
             }
-            PlanCache.put(cacheKey, found);
+            if (found != null && (found.win || found.lineFinished)) {
+                PlanCache.putRun(cacheKey, new PlanCache.Run(found,
+                        new Solver.Result[0], new boolean[0], new boolean[0], false));
+            } else {
+                Log.info("plan cache (B227): not stored -- the line did not finish the fight");
+            }
             // The digest is printed on purpose: when a verdict looks wrong the first question is
             // "was this really the position you were in", and a stored digest is the only way to
             // answer it from a log after the fight is over.
@@ -3275,7 +3861,7 @@ public final class Gameplay {
 
     private static boolean executeStepInternal() {
         if (!Gameplay.hasPlan()) {
-            status = "\u65e0\u8ba1\u5212\uff1b\u8bf7\u70b9\u300c\u8ba1\u7b97\u300d";
+            status = "\u65e0\u8ba1\u5212\uff1b\u8bf7\u70b9\u300c计算\u300d";
             Hud.set(Gameplay.lines());
             return false;
         }
@@ -3299,7 +3885,7 @@ public final class Gameplay {
             return false;
         }
         if (step == null) {
-            status = "\u8ba1\u5212\u5df2\u7ecf\u8d70\u5b8c\uff1b\u70b9\u300c\u8ba1\u7b97\u300d\u91cd\u7b97";
+            status = "\u8ba1\u5212\u5df2\u7ecf\u8d70\u5b8c\uff1b\u70b9\u300c计算\u300d\u91cd\u7b97";
             Hud.set(Gameplay.lines());
             return false;
         }
@@ -3635,7 +4221,23 @@ public final class Gameplay {
 
     /** Can this cached plan still start here? (turn, and a live card for its first step) */
     private static boolean cacheFits(Solver.Result cached) {
+        return Gameplay.cacheFits(cached, false);
+    }
+
+    /**
+     * B227 (user m01039): can this answer start in the live hand?
+     *
+     * @param allowSnapshot a snapshot answer (the ladder was stopped, but its line reached the end of
+     *                      the fight) has {@code terminal == false}; it may still be shown once.
+     */
+    private static boolean cacheFits(Solver.Result cached, boolean allowSnapshot) {
         if (cached == null || cached.plan == null || cached.plan.isEmpty()) {
+            return false;
+        }
+        // P9 (m00711): an answer neither the ladder nor the line declared final is a half line -- an
+        // old build may have stored one, and serving it is exactly the "SL 后还是算一半的答案" bug
+        // (B226). B227: a snapshot of COMPLETE lines is allowed; the caller decides when it expires.
+        if (!cached.terminal && !allowSnapshot) {
             return false;
         }
         Solver.Step first = cached.plan.get(0);
@@ -4784,7 +5386,7 @@ public final class Gameplay {
                 return;
             }
             if (deep != null) {
-                status = "\u6df1\u5ea6\u641c\u7d22\u8fdb\u884c\u4e2d\uff1a\u5148\u70b9\u300c\u8ba1\u7b97\u300d\u505c\u6b62\u5b83";
+                status = "\u6df1\u5ea6\u641c\u7d22\u8fdb\u884c\u4e2d\uff1a\u5148\u70b9\u300c计算\u300d\u505c\u6b62\u5b83";
                 Hud.set(Gameplay.lines());
                 return;
             }
@@ -5004,7 +5606,7 @@ public final class Gameplay {
         Log.info("escape policy: " + mode.label);
         if (plan != null) {
             plan = null;
-            status = "\u9003\u8dd1\u7b56\u7565\u5df2\u6539\u4e3a\u300c" + mode.label + "\u300d\uff1b\u70b9\u300c\u8ba1\u7b97\u300d\u91cd\u7b97";
+            status = "\u9003\u8dd1\u7b56\u7565\u5df2\u6539\u4e3a\u300c" + mode.label + "\u300d\uff1b\u70b9\u300c计算\u300d\u91cd\u7b97";
         } else {
             status = "\u9003\u8dd1\u7b56\u7565\uff1a \u300c" + mode.label + "\u300d";
         }

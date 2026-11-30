@@ -47,7 +47,7 @@ public final class Statics {
          *
          * <p>Read-back exists to carry post-step state (HP, powers, RNG) into the live world. A UI
          * screen is not state the live game needs from a simulation -- and writing the sandbox's copy
-         * back is exactly how "I only pressed F8 and a card choice screen appeared" happens.
+         * back is exactly how "I only pressed 计算 and a card choice screen appeared" happens.
          */
         public boolean discardOnReadBack;
 
@@ -409,7 +409,7 @@ public final class Statics {
         }
         // Shell statics: EVERY mutable static field of AbstractDungeon and CardCrawlGame.
         //
-        // This is the fix for "F8 and suddenly the death screen appears". A sandbox player that dies
+        // This is the fix for "计算 and suddenly the death screen appears". A sandbox player that dies
         // runs AbstractPlayer.damage, which assigns AbstractDungeon.deathScreen = new DeathScreen(...)
         // -- a LIVE static that was never in the mirror, so the object survived uninstall and the
         // game rendered a real death screen over a living player. Restoring the whole shell class

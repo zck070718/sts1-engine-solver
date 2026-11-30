@@ -154,7 +154,7 @@ STS2 的做法（取证：`C:\Users\YOKI\Desktop\CombatSolver-main`）：
   beam 截断可能丢线，所以 UI 不许把「前沿跑尽」说成「所有路线都会死」；
 - `solvePortfolio` 的四档（`{{10,96},{28,64},{64,32},{128,96}}`，份额 35/25/25/15）就是 STS2 的
   「基线 + 精炼成员」：只接受 `better()`（`StrategicDeficit.compare` 的胜→掉血→回合），
-  一旦 `provenOptimal` 立刻收工。F8 与 Shift+F8 的差别只剩预算，不再有「浅搜给差答案」这条路径。
+  一旦 `provenOptimal` 立刻收工。「计算」两档深浅的差别只剩预算，不再有「浅搜给差答案」这条路径。
 
 门禁 **S59**（5 项）：单只 `AcidSlime_S` + 10 张打击 → `win=true`、`hpLoss=0`（返回的是零伤线，
 不是遇见的第一条胜线）、`provenOptimal=true`、portfolio 不劣于单趟窄搜。
@@ -180,9 +180,9 @@ STS2 的做法（取证：`C:\Users\YOKI\Desktop\CombatSolver-main`）：
 - 「首胜后又搜了 N 层」就收工（旧 `REFINE_LAYERS=8`）。
 
 **预算口径**：`settings.txt` 的 `deepSeconds` / `deepNodes` 是唯一入口。默认 300s / 400k 节点（一次性迁移写
-`fullBudget=1`，之后玩家手动改就不再覆盖）；计算（F8 / 面板「计算」）也用它，不再有自己的 3/5/8/12s 阶梯；
+`fullBudget=1`，之后玩家手动改就不再覆盖）；计算（面板「计算」）也用它，不再有自己的 3/5/8/12s 阶梯；
 Boss 房 ×2（`ui/DeepBudget`，秒数封顶 600、节点封顶 1M）。面板上**没有**「加深」按钮（B43 删除）；
-唯一还用两次预算的入口是 Shift+F8 深度搜索（`Gameplay.deepened`，同样封顶，预算已 unlimited 时原样返回）。
+唯一还用两次预算的入口是深度搜索（`Gameplay.deepened`，同样封顶，预算已 unlimited 时原样返回）。
 
 **可观测性**（为什么敢让它跑十分钟）：`Result.layersAfterFirstWin`（首胜后又搜了几层）、
 `Result.frontierLeft`（还剩多少候选）、面板「已查阅 N 条世界线（M 条/s）」「已用 Xs / Ys」「⚠ Ns 没有新世界线」。
@@ -353,7 +353,7 @@ M2/M3（钩子仍被报出来；profile 是可选元数据而不是权限表）�
 1. 判定与 `score` 不变（R10 仍是一份实现）；本规则只决定「呈现哪条线、线有多长」。
 2. 续算失败（重建不了那条线）就退回原线并记 `orig route: ... replayed=` 诊断，不抛异常。
 3. `finishLine` 只追加「结束回合」，不改变既定出牌；补的回合数上限 8（足够让任何战斗结束）。
-4. 分帧路径（Shift+F8 / 昂贵战斗的 QuickSession）与阻塞路径必须同构，否则面板在 Boss 战又会给出半场线。
+4. 分帧路径（昂贵战斗的 QuickSession）与阻塞路径必须同构，否则面板在 Boss 战又会给出半场线。
 
 **门禁**：S84（低血量 + 全防御牌组必败 → `plan` 非空、`lineFinished=true`、标题含「最长生存线」）；S65 的比较口径同步改为「两条都是败线时比长度」（B44 之前它比掉血，会因为续算故意多掉血而误报）。
 ## R19 预算默认不限（P2-12，2026-10-31）

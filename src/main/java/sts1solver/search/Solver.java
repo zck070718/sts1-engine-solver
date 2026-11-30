@@ -816,6 +816,25 @@ public final class Solver {
     }
 
     /**
+     * B227 (user m01039): the best of the complete lines of a run, ignoring absent tiers.
+     *
+     * <p>{@link #better} is package-private, and the panel (sts1solver.Gameplay) has to merge the
+     * per-tier answers a stopped ladder left behind, so it needs the same ordering here.
+     */
+    public static Result bestOf(Result[] results) {
+        Result best = null;
+        if (results == null) {
+            return null;
+        }
+        for (Result r : results) {
+            if (r != null && better(r, best)) {
+                best = r;
+            }
+        }
+        return best;
+    }
+
+    /**
      * Route quality, in the order the reference project uses
      * (CombatSolver-main `src\Search\RouteQualityPolicy.cs:98-115` `ComparePrimary`):
      * won -> survives -> death-save uses -> strategic HP deficit -> growth -> combat end turn.
@@ -3415,6 +3434,11 @@ public final class Solver {
     }
 
     private static List<Action> candidates(World world) {
+        return candidates(world, Integer.MAX_VALUE);
+    }
+
+    /** P9: the same candidates, with the potion branch capped by what the line may still drink. */
+    private static List<Action> candidates(World world, int potionQuotaLeft) {
         world.install();
         try {
             // B125 (m03996 #2): a decided fight has no decisions; Legal.actions() answers empty
@@ -3435,7 +3459,7 @@ public final class Solver {
             if (!waiting.isEmpty()) {
                 return waiting;
             }
-            List<Action> list = Legal.actions();
+            List<Action> list = Legal.actions(potionQuotaLeft);
             return list;
         }
         finally {
@@ -3506,6 +3530,15 @@ public final class Solver {
          * still alive. The panel marks it "未算完，点「计算」继续"; it is never cached as a final answer.
          */
         public boolean pausedSnapshot;
+
+        /**
+         * P9 (user m00711): the ladder itself finished -- all potion tiers/cells ran (or the win was
+         * proven optimal), as opposed to a job cut off by 停止 or by the budget. Only an answer with
+         * this flag may enter {@link sts1solver.search.PlanCache}: a stopped/skipped half line used to
+         * be stored as "a converged answer" and was then served back forever (B226: 计算 looked dead
+         * and a save-scum got the same half answer again).
+         */
+        public boolean terminal;
 
         /**
          * m00448 (user m00448 #2): the line does not drink every potion the per-slot policy marked
@@ -3867,6 +3900,12 @@ public final class Solver {
         int netHpLoss = -1;
         /** m00420: signed twin of {@link #netHpLoss} -- the number every ordering reads. */
         int netHpValue = NO_NET;
+        /**
+         * P9 (user m00005 #3): potions this line has drunk so far, kept incrementally so the tiered
+         * search does not walk the whole path on every expansion. -1 means "not tracked" -- paths
+         * that never set it (the blocking solve, the rollout) fall back to {@link Solver#potionUses}.
+         */
+        int potionsUsed = -1;
 
         Node(World world, List<Action> list, int n, int n2, int n3, int n4, boolean bl, boolean bl2, int n5, int n6, String string) {
             this.world = world;
@@ -4771,6 +4810,8 @@ public final class Solver {
             node.netHpValue = 0;
             // B176: the root is captured from a finished board by definition.
             node.positionKey = Solver.positionKey(this.startDigest, true);
+            // P9: the root has drunk nothing; every child adds its own action's cost.
+            node.potionsUsed = 0;
             this.frontier.add(node);
             this.mustUse = PotionPolicy.mustUse();
         }
@@ -5112,7 +5153,7 @@ public final class Solver {
                 });
                 ArrayList<Node> arrayList2 = new ArrayList<Node>();
                 int beam = Solver.effectiveBeam(this.beamWidth);
-                // A1: same optional rollout re-ranking as the blocking path (Shift+F8).
+                // A1: same optional rollout re-ranking as the blocking path (deep search).
                 if (Solver.rolloutEnabled()) {
                     Solver.rerankByRollout(arrayList, Math.max(beam, beam * Solver.ROLLOUT_REFINE_FACTOR));
                 }
@@ -5170,7 +5211,7 @@ public final class Solver {
                     return;
                 }
                 long candStart = System.nanoTime();
-                this.currentActs = Solver.candidates(node.world);
+                this.currentActs = Solver.candidates(node.world, this.potionQuota(node));
                 long candUs = (System.nanoTime() - candStart) / 1000L;
                 if (candUs >= Solver.SLOW_STEP_US) {
                     // B170: enumerating actions can open screens and replay choices; that work is
@@ -5178,12 +5219,6 @@ public final class Solver {
                     Log.warn("slow candidates: " + (candUs / 1000L) + "ms layer=" + this.layer
                             + " node=" + this.nodeIndex + "/" + this.frontier.size()
                             + " actions=" + this.currentActs.size() + " (B170)");
-                }
-                // P7: a tier only allows its own number of potions, so once the line has drunk
-                // that many the potion branches are not offered at all (they are pure dead ends).
-                if (this.maxPotionUses != Integer.MAX_VALUE
-                        && Solver.potionUses(node.path) >= this.maxPotionUses) {
-                    this.currentActs = Solver.withoutPotions(this.currentActs);
                 }
                 ++this.expansions;
                 ++this.expansionsThisLayer;
@@ -5200,6 +5235,18 @@ public final class Solver {
             Action action = this.currentActs.get(this.actionIndex);
             ++this.actionIndex;
             this.expandAndRecord(node, action);
+        }
+
+        /**
+         * P9 (user m00005 #3): how many potions this line may still drink, from the quota the tier
+         * set and the count the node already carries. MAX_VALUE keeps the untiered behaviour.
+         */
+        private int potionQuota(Node node) {
+            if (this.maxPotionUses == Integer.MAX_VALUE) {
+                return Integer.MAX_VALUE;
+            }
+            int used = node.potionsUsed >= 0 ? node.potionsUsed : Solver.potionUses(node.path);
+            return Math.max(0, this.maxPotionUses - used);
         }
 
         private void expandAndRecord(Node node, Action action) {
@@ -5267,6 +5314,10 @@ public final class Solver {
                 int n2Score = this.deferPotionCost ? 0 : n2;
                 int n3 = Solver.score(n2s, n2Score, choice.win, choice.dead, this.layer + 1, choice.mhp, choice.block, choice.alive, saves, choice.gold - this.startGold) + (choice.win ? Solver.lootPoints(choice.loot) : 0) + (choice.win ? Solver.healPoints(choice.postHeal) : 0) + (choice.win ? GrowthCredit.valueOf(arrayList) : 0);
                 Node node3 = new Node(choice.child, arrayList, n3, Solver.rankOf(n3, choice.block, choice.energy, choice.powers), n, GameActionManager.turn, choice.win, choice.dead, choice.monsters, saves, choice.digest);
+                // P9: carry the running potion count so the next expansion's quota costs O(1).
+                node3.potionsUsed = node.potionsUsed >= 0
+                        ? node.potionsUsed + ("potion".equals(action.kind) ? 1 : 0)
+                        : Solver.potionUses(node3.path);
                 node3.positionKey = choice.positionKey;
                 node3.postHeal = choice.postHeal;
                 node3.loot = choice.loot;
@@ -5627,7 +5678,7 @@ public final class Solver {
                 }
             }
             // B44: a losing line has to reach the end of the battle here too (m13104). Without this
-            // the sliced path (F8 on a boss) handed back a line that stopped mid-fight.
+            // the sliced path (计算 on a boss) handed back a line that stopped mid-fight.
             boolean lineFinished = false;
             if (!this.best.win && list != null && !list.isEmpty()) {
                 java.util.List<Action> longer = Solver.finishLine(this.root, list, 8);
@@ -5648,7 +5699,7 @@ public final class Solver {
             profile.skipped = this.skipped;
             profile.transpositions = this.transpositions;
             // B184: the sliced path never printed the split, so the one place a player actually
-            // watches (the panel's F8 search) had no fork/install/apply numbers at all.
+            // watches (the panel's 计算 search) had no fork/install/apply numbers at all.
             Log.info(profile.line());
             // G2 (JUDGMENT.md): same split as solveInternal -- win is the verdict, the reference's
             // actionCount > 0 travels as Result.completeVictory.
@@ -5886,6 +5937,67 @@ public final class Solver {
         /** P7b: the potion-worldline hint of the running cell (empty in the tier-order rollback). */
         public String hint() {
             return this.current == null ? "" : this.current.hint();
+        }
+
+        /*
+         * P9: the potion tiers live inside the tiered ladder, so an ordinary fight (this class, not
+         * the narrow-deep QuickSession.session) has to forward 跳过/切换 here. Without these the panel
+         * saw tiers()==0 for every non-boss fight and greyed both buttons out (user m00432).
+         */
+        public int tiers() {
+            return this.current == null ? 0 : this.current.tiers();
+        }
+
+        public int tierIndex() {
+            return this.current == null ? -1 : this.current.tierIndex();
+        }
+
+        public boolean tierRunning(int i) {
+            return this.current != null && this.current.tierRunning(i);
+        }
+
+        public Solver.Result tierResult(int i) {
+            return this.current == null ? null : this.current.tierResult(i);
+        }
+
+        public boolean tierConverged(int i) {
+            return this.current != null && this.current.tierConverged(i);
+        }
+
+        public boolean tierSkipped(int i) {
+            return this.current != null && this.current.tierSkipped(i);
+        }
+
+        public String tierText() {
+            return this.current == null ? "" : this.current.tierText();
+        }
+
+        /** P9 (user m00711): why the ladder ended ("" while it still runs); see PotionTieredSession. */
+        public String endWhy() {
+            return this.current == null ? "" : this.current.endWhy();
+        }
+
+        public boolean canSkipTier() {
+            return !this.finished && this.current != null && this.current.canSkipTier();
+        }
+
+        /** P9: jump the running tier; true means the ladder ran out and this job is over. */
+        public boolean skipTier() {
+            if (this.finished || this.current == null || !this.current.canSkipTier()) {
+                return false;
+            }
+            // m00500: advance() forwards a pending stop to the running tier on every slice, so a skip
+            // that left it set would stop the NEW tier on its first slice ("按下跳过就停了").
+            this.stopRequested = false;
+            if (this.current.skipTier()) {
+                // No tier left: the job finished with what the earlier tiers produced.
+                this.finished = true;
+            }
+            // P9 (user m00711): the callers use this answer as "the whole job ended", so it has to
+            // mean exactly that. It used to return true unconditionally, which made QuickSession
+            // finish the job on EVERY 跳过 -- the next tier was built and then thrown away, and
+            // finishQuick() cached the half line (B225: "跳过后显示已经算完").
+            return this.finished;
         }
 
         /*

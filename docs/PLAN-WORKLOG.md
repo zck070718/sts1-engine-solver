@@ -2472,7 +2472,7 @@ core **476/0**（S1–S187，_tmp/run-core-b129.txt）。jar 1008516 B，sha256 
 点一下把定位问题需要的东西打包成一个 zip，并直接在资源管理器里选中它。
 
 - 位置与几何：`ui/PanelLayout.reportRect` / `hitTestReport`，落在标题行（`headerHeight=64`）右侧，
-  84×22。**没有进 `IDS`**：网格是 2×5，加第 11 个按钮会把整个面板往下顶一行，而 S64 固定断言
+  84×22。**没有进 `IDS`**：网格是 2×5，加第 11 个按钮会把整个面板往下顶一行（**P9 已订正**：2026-11-30 起改为 2×6、12 键，面板增高 42px，见 PLAN-P9），而 S64 固定断言
   `IDS` 数组，改网格等于同时改门禁的口径。collapsed 时不响应。
 - 点击：`ui/Panel.update` 先判 report 命中并消费这次点击（`InputHelper.justClickedLeft=false`）再 return，
   所以标题行点击不可能被读成网格按钮；`ui/Panel.render` 用 `drawButton` 画，标签来自
@@ -3291,3 +3291,62 @@ user m00005「查看最新日志，分析内存占用过大的原因」→ m0043
 - **验收**：同局面算到暂停（线已 win）→ SL 回同一局面 → 点「计算」显示「缓存命中（SL 前的快照答案…）」；再点 → 日志 `consumed it and searching again` 并进入新搜索；暂停时线没打完 → SL 后不显示缓存、直接重搜。
 
 - **发布（user m01385）**：版本 1.0.21。`docs/WORKSHOP-DESCRIPTION.md` 加 1.0.21 说明；`resources/ModTheSpire.json` `version` 1.0.19→1.0.21（1.0.20 发布时漏改，本次一并修正，jar 内 `/sts1-engine-solver.version` 与游戏内 mod 列表都读这里）；重新构建 → **1,356,173 B**、BUILD OK；`tools\install.ps1 -SkipBuild` → `INSTALL OK`，sha256 `838A660D…088F`；工坊暂存 jar 换成该文件，`config.json`（GBK/936 无 BOM，5,320 B，备份 `config.json.bak-20261129c`）同步 description 与 changeNote（1.0.21 说明）。上传第一次 `SteamResult=Fail`，原样重跑即 `Successfully updated workshop item!`（条目 3839053516）。Git 提交 `169f3ea`，`tools/push-github.ps1` 打印 `PUSH OK`（`git ls-remote` 复核 `169f3ea`）。
+
+
+---
+
+## P9 药水档位：跳过 / 切换 / 按档生成动作（2026-11-30，✅ 已安装待实机）
+
+**需求**（user m00005）：面板加「跳过」，从药水档 1（0 瓶）跳到档 2（1 瓶）再跳档 3（2 瓶），档数由当时的药水栏位决定。追加（m00180）：不做改键；分档结果做成「切换」按钮；没算到的档显示没结果，算了没算完显示当前最优。裁决（m00199）：不结转预算；档 0 的动作列表里不能有药水动作，档 i 的喝药动作数量与档位一致，**不做强制层数喝药**。定稿（m00273）：部分解（用了 j<i 瓶）显示无结果；cell 模式跳到下一 rung 第 0 档；12 键按方案排。
+
+**根因**：档位推进写在 `PotionTieredSession.advance()`/`tierDone()` 内部（`this.tier++`），外部唯一控制点是「整任务停止」，所以既不能跳档也不能分档查看；面板只有单个 `plan` 槽位（Gameplay.java:41），分档结果无处存放；面板 `IDS` 固定 10 项（2×5），没有空位；药水档靠「展开后 `withoutPotions()` 截断」维持，档 0 先生成再删除，白花枚举时间且一致性依赖实现顺序。
+
+**改法**：
+- `PotionTieredSession`：`tierResult[]/tierConverged[]/skipped`；`skipTier()`（丢弃 frontier 前把节点折进总数；非 cell 档位 +1 并立即 `startTier()`；cell 模式 `rung++, tier=0`；末档结束 `finishAll("skipped")`）；`mergeTier()` 只收 `r.potionsUsed == limits[i]`；`tierText()` 状态行文案。
+- `QuickSession`：`skipTier/canSkipTier` 与档位查询透传。
+- `Gameplay`：`tierViews/tierViewIdx/smartPlan` + `TierView`；`skipTier()/cycleTierView()/showTierView()/showPlan()`；`finishQuick` 抽 `showPlan` 并保留钉住的档；`tickQuick` 状态行加档位段；清表点=新搜索/战斗结束/异常/新战斗。
+- `Legal.actions(int potionQuotaLeft)`、`Solver.candidates(World,int)`、`Node.potionsUsed` 增量计数、`Session.potionQuota(node)`；删除 Solver.java 原 5182-5187 的事后截断。
+- `PanelLayout` 12 键（2×6，280→322 px）、`Panel.enabledFor` + `drawButton(enabled)`。
+- `Probe` S64 `expected` 同步 12 项。
+
+**验证**：`tools\build.ps1` BUILD OK（1,360,120 B）；`tools\install.ps1` INSTALL OK（sha256 `6A30B1880D2525E77B498A175FE450641CED836DD04D5900CF790D9034FBB4F8`）。按用户约定不自动跑门禁，等待实机验收四项（见 PLAN-P9 §8）。
+
+**已知边界**：被跳档仅部分解；SL 后档位视图丢失；缓存命中时切换置灰；钉住档时收尾文案仍描述智能结果。
+
+**修订（user m00432，同日）**：两个按钮在普通战斗全灰 —— 根因是档位只接了 `QuickSession.session`（仅 narrowDeep 存在），普通战斗的梯子在 `Solver.PortfolioSession.current` 里。改法：`PotionTieredSession.canSkipTier()`、`PortfolioSession` 转发 9 个档位方法（`skipTier` 末档置 `finished`）、`QuickSession` 双路查询、`captureTierViews` 在 `n<=1` 时清表。BUILD OK 1,360,629 B，INSTALL OK，sha256 `23F2CAFFDB6FF47563DF4AD5053467C2B2CC1D12747CF73483C31ECB11384B84`。
+**布局调整（user m00467，同日）**：按草图把第 3 行改为「药水|局外收益」、第 4 行「切换|跳过」（只换 IDS/LABELS 顺序，id 分派不受影响；Probe S64 expected 同步）。BUILD OK 1,360,633 B，INSTALL OK，sha256 `B6EF75732224F1539A5875C0DDDCC4ADB2D9BE845A0859C08071B030C4BCAEE2`。
+**修订（user m00500，同日）三个 bug**：
+- ①「暂停后按跳过只显示没有可跳过」：暂停走 `finishQuick()` 把任务移进 `parked`（`quick=null`），而 `canSkipTier()` 只认 `quick`，`skipTier()` 开头也 `quick==null` 就返回 ⇒ 暂停后按钮恒灰。改法：新增 `Gameplay.resumeParkedJob(long extraMs)`（`startQuickSolve` 的续算分支改为调它，行为不变）；`canSkipTier()` 在 `quick==null` 时认 `parked`（未结束、可跳、inFight、同一 player、boardStamp 相同）；`skipTier()` 先 `resumeParkedJob(0L)` 接回暂停的树（**不额外给预算**，被跳过档没花完的时间即余量）再跳。`PotionTieredSession.skipTier`/`QuickSession.skipTier` 补「清暂停」：`idle=now-pausedAt` 计入 `startedAt`、`paused=false`、`stopRequested=false`（否则 `PortfolioSession.advance` 每片转发 stop，新档立刻被停）。
+- ②「第 1 档算过/暂停过，切换显示无结果」：`tierResult[i]` 只由 `mergeTier` 写，暂停档永不 `tierDone` ⇒ null。改法：`tierResult(i)` 回落到「`current != null && tier == i` 时返回 `current.result()`」；`showTierView` 的未算完分支加「用药水 j 瓶」（部分解瓶数可能少于档位）。
+- ③「切回智能标题仍是第三档」：面板画 `Hud.set` 缓存列表，`showTierView(idx<0)` 只改 status 没重发布。改法：该分支补 `Hud.set(lines())`。
+校验：BUILD OK 1,361,302 B，INSTALL OK，sha256 `60DAB23A491A2C76927E5C73B330684F4F9DF2464576251DA894370D7165B50F`。未跑门禁（用户实测）。代价/风险/影响见 `PLAN-P9.md` §11。
+
+### 2026-11-30 B225/B226：跳过被判成任务结束、半截答案入缓存（user m00711/m00825/m00853）
+
+用户 m00711 报三条：①计算中按「跳过」提示没在算；②钉住某档后按「跳过」显示已算完，实际还能继续，再点「计算」没反应；③SL 后仍给算了一半的「当前最优」且计算无效。规则（m00711）：**计算中跳过=立即开算下一档；停止时跳过=排队，等点「计算」再算**。m00825「都按照你说的做」，m00853 选定复制计划为纯文本（不做 JSON）。B223 的「快照答案缓存」通道因此作废。
+
+- **A（主因）**：`Solver.java:5952 PortfolioSession.skipTier()` 的 javadoc 写「true=梯子走完」，实现却无条件 `return true`；`QuickSession.java:407` 写 `ended = portfolio.skipTier()` ⇒ 普通战斗任何一次跳过都被判成整个任务结束 ⇒ `finished` ⇒ 下一帧 `tickQuick`（`Gameplay.java:1310`）直接 `finishQuick()`，刚建的下一档从未 `advance`。日志：`potion tier: skip from=0 to=1` 与 `plan cache (B223): stored a converged answer`/`reason=stopped` 同一毫秒，此后 10+ 次 `plan cache: hit`，再无 `quick search: started`。
+- **B（缓存污染）**：`finishQuick` 只判 `!wasPaused || snapshotAnswer`，`complete=false` 也入缓存；命中只 `return` 不建 `quick`；`cacheFits` 不校验终局；旧条目 `reason=layers` 让「按 reason 拦停」失效 ⇒ SL 命中旧半截答案。
+- **C（档位钉住）**：`finishQuick` 只在 `tierViewIdx<0` 时 `showPlan`；`skipTier` 也不复位 ⇒ 停在旧档「像已算完」。
+- **D（语义不符）**：停止态跳过会 `resumeParkedJob(0)` 立即续算（m00500 旧语义），与 m00711 冲突。
+- **改法**：`skipTier()` 改 `return this.finished;`、`QuickSession` 改 `ended = skipTier() && finished()`；`Solver.Result.terminal` + `PotionTieredSession.endWhy`（`finishAll` 置 `best.terminal = !"skipped".equals(why)`）+ `finishQuick` 只存 `!wasPaused && r.terminal` + `cacheFits` 拒非终局；`Gameplay` 新增 `tierSkipArmed/tierSkipBase` + `tierCountNow/tierIndexNow/applyArmedTierSkips`，停止态跳过只排队（状态行「已记下：下次「计算」从 i/N 档开始」），点「计算」时建梯子后逐档跳（只有跳成功才递减）；`skipRunningTier()` 先 `tierViewIdx=-1` 回智能再跳；新增「重算」`canRecompute/recompute`（删本条缓存、释放停放树、立即开搜）。
+- **复制计划**（B 格式）：新建 `search/PlanClipboard.java`（`put` 写 AWT 剪贴板，失败落 `Log.dir()/clipboard-*.txt` 并回填状态行；`routeText` 复用 `RouteRow`，当前步标 ▶，`LIMIT=12000`）；`Gameplay.planClipboardText` 拼表头（角色/层/回合/敌人/我方/药水栏/药水档/结论/耗时节点）+「计划：」+ 页脚时间戳；按钮闪「已复制」1.5s。**不做 JSON**。
+- **14 键（2×7）**：row1 计算｜执行一步，row2 自动出牌｜秒数，row3 节点｜节奏，row4 药水｜局外收益，row5 切换｜跳过，row6 重算｜复制计划，row7 收起｜隐藏；`PanelLayout.IDS/LABELS`、`Probe` S64 `expected` 同步。排队时「跳过」标签「跳过+N」（封顶 +9）。
+- **构建/安装**：首次 build 报 `Gameplay.java:2167 cannot find symbol snapshotAnswer`（wasPaused 分支残留文案），删该分支后 BUILD OK；`tools\install.ps1` → `INSTALL OK`，jar **1,366,840 B**，sha256 `300EC82F6AE9BEE51A460C55D56E8D5B5FD167ABD503EF0127223EF064705CA1`。**未跑门禁**（用户自测口径）。
+- **代价**：每帧多 ≤6 次数组读（无分配）；排队时建任务多跑一片 4ms `advance`；`Result` +1 boolean、`Gameplay` +2 int +1 long；复制仅按键时拼 ≤12k 字符。
+- **风险**：排队只在同场战斗同局面有效（换层/换药水/读档清零）；SL 后必须重搜（首屏变慢，不再给误导路线）；绕过 `finishAll` 的异常路径不入缓存；复制依赖 AWT，失败回退文件。
+- **影响**：面板 14 键、多两键与「跳过+N」「已记下」文案；跳过后不再终结任务；缓存命中率下降；自动出牌与其它 mod 无交互。
+- **文档**：`PLAN-P9.md` §12（根因/改法/代价/风险/影响/实测 8 条/回滚）、`PLAN-BUGS.md` B225/B226、`PLAN.md` P9 行与 bug 总表两行。
+
+## 2026-11-30 B227：SL 后先回放 SL 前的分档结果（推翻 B226 的判据）
+
+用户 m01039 纠正：**「半截答案」只指世界线没有打到战斗结束**，不是「梯子没算完」。SL 后第一次点「计算」应立刻给 SL 前的分档结果（智能 = 已算完各档最优，切换可看各档），**同一局面第二次点「计算」才重算**；m01077 补充：多次 SL 只要没按过「重算」、也没按过第二次「计算」，就一直显示同一份计划。
+
+- **判据（三层）**：`win || lineFinished`（B44）= 是不是答案；`Result.terminal` = 要不要重算；`tierConverged` = 文案。B226 把 `terminal` 当答案有效性，方向错了。
+- **改法**：`Solver.bestOf(Result[])` 新增（复用 `better`）；`PlanCache` 条目 `Result` → `Run{smart, tiers[], done[], skipped[], snapshot, shownFor(WeakReference<AbstractPlayer>)}`，新增 `takeRun/getRun/putRun`；`Gameplay` 删 `cacheShownKey`，新增 `answerable/restoreTierViews`，`finishQuick` 按线完整度存 final / snapshot（无完整线不存），`startQuickSolve` 命中分支回放整张分档表并在 `snapshot` 时写 `shownFor`，`cacheFits(Result, allowSnapshot)` 双参重载，`tierLine()` 缓存态显示「药水档 N 档（SL 前缓存）」，`solveLive` 只存完整线。
+- **未改**：`PotionTieredSession` / `QuickSession` / `PortfolioSession` / `Panel` / `PanelLayout` / `Probe`。
+- **构建/安装**：BUILD OK，`INSTALL OK`，jar **1,368,627 B**，sha256 `FCFE0890AC81E09F5164BF75E6D741CF6C78CEB5C4D7F03F388F6A007E4EAEF6`（未跑门禁，用户自测）。
+- **代价**：按键帧多一次 `PlanCache` 查找；命中时复制 ≤6 个结果引用 + 3 组小数组；`PlanCache` 每条约 +40 B。
+- **风险**：停止时屏幕线（未算完）与 SL 后回放的线（完整线最优）可能不同；若某条 SL 复用同一 `AbstractPlayer`，第二次 SL 会被当「已显示」而需重算一次（改 `shownFor` 判据即可）；快照消费后不可恢复。
+- **影响**：SL 后首屏立刻有计划与档位表；自动出牌命中快照要求 `planVerified`；其它 mod 无交互。
+- **文档**：`PLAN-P9.md` §13（判据/改法/行为/代价/风险/影响/实测 8 条/回滚）、`PLAN-BUGS.md` B227（并在 B226 的修法行标注被修订）、`PLAN.md` P9 行与 bug 总表 B227 行。

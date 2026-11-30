@@ -27,6 +27,18 @@ public final class Legal {
     }
 
     public static List<Action> actions() {
+        return actions(Integer.MAX_VALUE);
+    }
+
+    /**
+     * P9 (user m00005 #3): {@code potionQuotaLeft} is how many potions this line may still drink.
+     *
+     * <p>0 is the tier-0 case: the potion branch is never entered, so a "no potion" tier CANNOT drink
+     * and needs no post-hoc filtering. Before this the search enumerated every potion branch and then
+     * rebuilt the list without them, which cost time and made the guarantee depend on when the filter
+     * ran, not on what the tier is.
+     */
+    public static List<Action> actions(int potionQuotaLeft) {
         List<Action> out = new ArrayList<Action>();
         try {
             // B125 (m03996 #2): a decided fight has no decisions. The game itself skips the turn
@@ -87,7 +99,7 @@ public final class Legal {
             // The whole bar can be switched off (settings.txt search.potions=ban, P6-12): the same
             // fight is then solved twice -- with and without the belt -- which is the only way to see
             // what the potions are actually worth in the plan.
-            for (int s = 0; sts1solver.search.Limits.potionsOffered()
+            for (int s = 0; potionQuotaLeft > 0 && sts1solver.search.Limits.potionsOffered()
                     && s < AbstractDungeon.player.potions.size(); s++) {
                 AbstractPotion p = AbstractDungeon.player.potions.get(s);
                 if (p == null || p instanceof PotionSlot) {

@@ -137,7 +137,7 @@ Last full run: **54 checks, 0 failures**. Highlights:
 | Search leaves the live fight untouched | digest equal before/after |
 | Sandbox actions leave the live fight untouched | digest equal, 3 actions executed |
 | Static leak check around a sandbox session | **457 inventory fields, 0 changed**, restore exact |
-| Gameplay path (F8/F9/F10 logic) on a real fight | solved, executed, **won at 74/80**, 0 drift |
+| Gameplay path (计算/自动出牌 logic) on a real fight | solved, executed, **won at 74/80**, 0 drift |
 
 ## Content coverage (measured, not claimed)
 

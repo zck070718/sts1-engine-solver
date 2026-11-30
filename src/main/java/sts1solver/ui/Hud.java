@@ -83,7 +83,7 @@ public final class Hud implements PostRenderSubscriber {
 
     /**
      * m21115-2: the boxes are an autopilot aid, not part of the plan view. A plan computed with the
-     * button (F8 / 计算) used to paint the card it wanted on the board even though nobody was going
+     * button (计算 / 计算) used to paint the card it wanted on the board even though nobody was going
      * to play it; the player asked for the markers only while 自动出牌 is running.
      */
     private static volatile boolean autopilotMarkers = true;
@@ -251,21 +251,21 @@ public final class Hud implements PostRenderSubscriber {
         return enabled;
     }
 
-    /** F12: draw a fixed banner no matter what state the solver is in. */
+    /** The demo banner: draw a fixed banner no matter what state the solver is in. */
     /**
-     * F12: a 5-second demo of the overlay, then back to the real plan.
+     * A 5-second demo of the overlay, then back to the real plan.
      *
-     * <p>It used to latch on, which meant the real plan stopped being drawn after one F12 press
+     * <p>It used to latch on, which meant the real plan stopped being drawn after one demo press
      * (reported: "after F12 it no longer shows how to play"). A diagnostic must not be able to hide
      * the thing it is diagnosing.
      */
     public static void demo() {
         demoUntil = System.currentTimeMillis() + 5000L;
         enabled = true;
-        Log.info("F12: overlay demo for 5s");
+        Log.info("overlay demo for 5s");
     }
 
-    /** Stops the demo immediately (F8/F10 do this: the player is back to the real plan). */
+    /** Stops the demo immediately (计算/F10 do this: the player is back to the real plan). */
     public static void demoOff() {
         demoUntil = 0L;
     }
@@ -294,7 +294,7 @@ public final class Hud implements PostRenderSubscriber {
         List<String> l = demoActive() ? demoLines() : lines;
         if (!enabled) {
             // P2-10: hidden means "draw nothing but the tab that brings the panel back", so the
-            // mouse can undo a hide without knowing the F11 hotkey.
+            // mouse can undo a hide without knowing a hotkey that has since been removed.
             if (!demo) {
                 try {
                     if (CardCrawlGame.mode != CardCrawlGame.GameMode.GAMEPLAY) {
@@ -589,7 +589,7 @@ public final class Hud implements PostRenderSubscriber {
 
     private static List<String> demoLines() {
         List<String> out = new ArrayList<String>();
-        out.add("STS1 Engine Solver — overlay demo (F12 to hide)");
+        out.add("STS1 Engine Solver — overlay demo");
         out.add("if you can read this, the panel works");
         out.add("If this is visible but no plan was, the solver produced no plan.");
         return out;

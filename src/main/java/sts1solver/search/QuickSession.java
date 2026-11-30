@@ -4,10 +4,10 @@ import sts1solver.mirror.World;
 import sts1solver.util.Log;
 
 /**
- * P2-9: the F8 quick solve as a slice-able job.
+ * P2-9: the 计算 quick solve as a slice-able job.
  *
- * <p>F8 used to call {@link Solver#solvePortfolio} on the render thread, so the game froze for the
- * whole budget (3-12s). The deep search (Shift+F8) already solved this by advancing a
+ * <p>计算 used to call {@link Solver#solvePortfolio} on the render thread, so the game froze for the
+ * whole budget (3-12s). The deep search (deep search) already solved this by advancing a
  * {@link Solver.PortfolioSession} in ~40ms slices between frames; this class gives the quick path
  * the same shape without changing the algorithm:
  *
@@ -373,6 +373,131 @@ public final class QuickSession {
             return this.portfolio.hint();
         }
         return this.session == null ? "" : this.session.hint();
+    }
+
+    /**
+     * P9 (user m00005): hand the 跳过 press to the tiered job. False when there is nothing to jump to
+     * (no job yet, no tier left, or only one tier). A PAUSED job is skipped too (m00500): the pause is
+     * waiting for a way forward, and 跳过 is one.
+     *
+     * <p>The tier ladder lives in {@link PotionTieredSession}: the narrow-deep job holds it directly,
+     * every ordinary fight holds it inside {@link Solver.PortfolioSession}. Both paths are forwarded
+     * here -- before, only the narrow one was, so the panel saw no tiers on ordinary fights and greyed
+     * the 跳过/切换 buttons out (user m00432).
+     */
+    public boolean skipTier() {
+        if (this.finished) {
+            return false;
+        }
+        // m00500 (user m00500 #1): ask the child FIRST. It is the one that may refuse (nothing to jump
+        // to), and a refusal must leave this wrapper -- including the paused flag -- exactly as it was.
+        boolean wasPaused = this.paused;
+        boolean ended;
+        Solver.Result now;
+        if (this.session != null) {
+            if (!this.session.canSkipTier()) {
+                return false;
+            }
+            ended = this.session.skipTier();
+            now = this.session.result();
+        } else if (this.portfolio != null) {
+            if (!this.portfolio.canSkipTier()) {
+                return false;
+            }
+            // P9 (user m00711): PortfolioSession.skipTier() answers "the ladder ran out", NOT "the
+            // press was handled". Reading the old unconditional true as "ended" finished the job on
+            // every 跳过, so the freshly built next tier was never advanced (B225).
+            ended = this.portfolio.skipTier() && this.portfolio.finished();
+            now = this.portfolio.result();
+        } else {
+            return false;
+        }
+        if (wasPaused) {
+            // The child was un-paused by skipTier(); mirror that here and hand the idle span back so
+            // the panel's "已用 Ns" (and the next tier's slice) excludes the time spent paused.
+            long idle = Math.max(0L, System.currentTimeMillis() - this.pausedAt);
+            this.paused = false;
+            this.pausedAt = 0L;
+            this.startedAt += idle;
+            if (this.lastProgressAt != 0L) {
+                this.lastProgressAt = System.currentTimeMillis();
+            }
+            Log.info("quick skip: unpaused by the skip (m00500) idle=" + idle + "ms");
+        }
+        if (ended) {
+            this.best = now;
+            this.stampTotals();
+            this.finished = true;
+        }
+        return true;
+    }
+
+    /** P9 (user m00711): why the ladder ended ("" while it still runs); see PotionTieredSession. */
+    public String endWhy() {
+        if (this.session != null) {
+            return this.session.endWhy();
+        }
+        return this.portfolio == null ? "" : this.portfolio.endWhy();
+    }
+
+    /** P9: is there a tier left to jump to right now? */
+    public boolean canSkipTier() {
+        if (this.finished) {
+            return false;
+        }
+        if (this.session != null) {
+            return this.session.canSkipTier();
+        }
+        return this.portfolio != null && this.portfolio.canSkipTier();
+    }
+
+    public int tiers() {
+        if (this.session != null) {
+            return this.session.tiers();
+        }
+        return this.portfolio == null ? 0 : this.portfolio.tiers();
+    }
+
+    public int tierIndex() {
+        if (this.session != null) {
+            return this.session.tierIndex();
+        }
+        return this.portfolio == null ? 0 : this.portfolio.tierIndex();
+    }
+
+    public boolean tierRunning(int i) {
+        if (this.session != null) {
+            return this.session.tierRunning(i);
+        }
+        return this.portfolio != null && this.portfolio.tierRunning(i);
+    }
+
+    public Solver.Result tierResult(int i) {
+        if (this.session != null) {
+            return this.session.tierResult(i);
+        }
+        return this.portfolio == null ? null : this.portfolio.tierResult(i);
+    }
+
+    public boolean tierConverged(int i) {
+        if (this.session != null) {
+            return this.session.tierConverged(i);
+        }
+        return this.portfolio != null && this.portfolio.tierConverged(i);
+    }
+
+    public boolean tierSkipped(int i) {
+        if (this.session != null) {
+            return this.session.tierSkipped(i);
+        }
+        return this.portfolio != null && this.portfolio.tierSkipped(i);
+    }
+
+    public String tierText() {
+        if (this.session != null) {
+            return this.session.tierText();
+        }
+        return this.portfolio == null ? "" : this.portfolio.tierText();
     }
 
     /**

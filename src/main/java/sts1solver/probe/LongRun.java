@@ -8,7 +8,7 @@ import sts1solver.util.Log;
 /**
  * Does a long search (the A0 default of 300s, or ten minutes) keep making progress, or does it
  * stall and burn memory? The user asked for exactly this (m06945: "if the fight is long and
- * complicated I can wait ten minutes, as long as it is really computing"). F8 now runs the
+ * complicated I can wait ten minutes, as long as it is really computing"). 计算 now runs the
  * sliced {@link Solver.PortfolioSession} path, so this probe exercises the shipped path: 40ms
  * slices, the same portfolio profiles, A3 parking included.
  *
@@ -127,7 +127,7 @@ public final class LongRun {
                 }
             }
         }
-        // Let a stopped session settle so the reported result is the one F8 would show.
+        // Let a stopped session settle so the reported result is the one 计算 would show.
         int guard = 0;
         while (!s.finished() && guard++ < 200) {
             s.advance(SLICE_MS);

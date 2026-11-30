@@ -38,7 +38,7 @@
 
 - `splits=68`——搜索**确实模拟了分裂**；`deepest=43`——存在 43 步深的线；
 - 但最终计划只有 3 步：没找到胜线时，评分选的是"掉血最少"的短线段，不是能打到结束的深线。
-  于是 F10 跑到计划末尾会触发重算——这就是"算一半再算"的根源。
+  于是自动出牌跑到计划末尾会触发重算——这就是"算一半再算"的根源。
 
 **修复**：没找到胜线时，报**探索到的最深且可执行**的整条线（先 replay 验证整条线可执行、
 且掉血不超过最短线 + max(6, maxHp/5)），日志 `route: no win found, reporting the deepest playable line`，
@@ -68,7 +68,7 @@ SPLIT replay: monster group 1 -> 3 at step 5 (turn 3)
 - `Solver.Session`：单次 pass，`advance(ms)` 每次最多跑 40ms 就返回；
 - `Solver.PortfolioSession`：同样的成员/份额/升档逻辑，逐个成员切片推进；
 - 片与片之间：所有世界都是分离对象，实机 statics/帧长/音频都已还原 → 游戏正常渲染；
-- `Gameplay`：Shift+F8 启动，面板显示进度，F8 停止保留最优线；收尾走完整审计（digest/渲染/UI/VFX）。
+- `Gameplay`：「计算」启动，面板显示进度，再点「计算」停止并保留最优线；收尾走完整审计（digest/渲染/UI/VFX）。
 
 实测（门禁 S18，合成双怪战）：`slices=130 nodes=818 finished=true`，每片之间 `World.anyInstalled()==false`，
 整段搜索后实机 digest 不变；停止测试 `slices=1 finished=true plan=3`（立刻收尾）。

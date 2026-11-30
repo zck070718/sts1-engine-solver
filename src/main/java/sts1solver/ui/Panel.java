@@ -358,6 +358,18 @@ public final class Panel {
             // SolverPotionStrategyPanel). The whole-belt switch is the menu's first row.
             potionMenuOpen = !potionMenuOpen;
             potionMenuHover = -1;
+        } else if ("skip".equals(id)) {
+            // P9 (user m00005): give up this potion tier's remaining budget and start the next one.
+            sts1solver.Gameplay.skipTier();
+        } else if ("switch".equals(id)) {
+            // P9: 智能 -> 第1档 -> ... -> 第n档 -> 智能.
+            sts1solver.Gameplay.cycleTierView();
+        } else if ("recompute".equals(id)) {
+            // P9 (m00711, D7): drop this board's cached answer (and any parked tree) and search again.
+            sts1solver.Gameplay.recompute();
+        } else if ("copy".equals(id)) {
+            // P9 (m00853): the plan as plain text, for a chat or a bug report.
+            sts1solver.Gameplay.copyPlan();
         } else if ("growth".equals(id)) {
             // B143 (user m10519): price or ignore out-of-combat gains (gold, max HP, permanent
             // damage, upgrades, potions). Saved in settings.txt; the label carries the live state.
@@ -403,7 +415,10 @@ public final class Panel {
                     // header band too was the duplicate text the player asked to remove.
                     for (int i = 0; i < PanelLayout.IDS.length; i++) {
                         float[] r = PanelLayout.rect(i, Settings.WIDTH, Settings.HEIGHT, scale);
-                        drawButton(sb, font, r[0], r[1], r[2], r[3], labelFor(i), hover == i);
+                        // P9: 跳过/切换 are dimmed while they would do nothing, so the panel never
+                        // offers a click it is going to ignore.
+                        boolean on = enabledFor(i);
+                        drawButton(sb, font, r[0], r[1], r[2], r[3], labelFor(i), hover == i && on, on);
                     }
                 }
                 drawPlanText(sb, font, planLines, scale);
@@ -430,7 +445,7 @@ public final class Panel {
     /**
      * The only thing drawn while the overlay is hidden (P2-10): a tab that brings it back.
      *
-     * <p>Before this, hiding the panel was one-way for a mouse-only player -- the F11 hotkey was the
+     * <p>Before this, hiding the panel was one-way for a mouse-only player -- a hotkey (since removed) was the
      * only way back. The tab is drawn and hit-tested at {@link PanelLayout#hiddenTabRect}.
      */
     public static void renderHidden(SpriteBatch sb) {
@@ -519,14 +534,56 @@ public final class Panel {
         if (PanelLayout.IDS[i].equals("potion")) {
             return sts1solver.search.Limits.potionsLabel();
         }
+        if (PanelLayout.IDS[i].equals("switch")) {
+            return sts1solver.Gameplay.tierViewLabel();
+        }
+        if (PanelLayout.IDS[i].equals("skip")) {
+            // P9 (m00711, P8): a queued press is visible ("跳过+1", capped at 9) -- otherwise the
+            // press that only arms something reads as "nothing happened".
+            int armed = sts1solver.Gameplay.skipArmedCount();
+            return armed > 0 ? "跳过+" + Math.min(9, armed) : "跳过";
+        }
+        if (PanelLayout.IDS[i].equals("copy")) {
+            return sts1solver.Gameplay.copyFlashing() ? "已复制" : "复制计划";
+        }
         if (PanelLayout.IDS[i].equals("growth")) {
             return sts1solver.search.GrowthBook.countingLabel();
         }
         return PanelLayout.LABELS[i];
     }
 
+    /** P9: 跳过/切换 only mean something while a search runs / has per-tier answers. */
+    private static boolean enabledFor(int i) {
+        String id = PanelLayout.IDS[i];
+        if ("skip".equals(id)) {
+            return sts1solver.Gameplay.canSkipTier();
+        }
+        if ("switch".equals(id)) {
+            return sts1solver.Gameplay.hasTierViews();
+        }
+        if ("recompute".equals(id)) {
+            return sts1solver.Gameplay.canRecompute();
+        }
+        if ("copy".equals(id)) {
+            return sts1solver.Gameplay.canCopyPlan();
+        }
+        return true;
+    }
+
     private static void drawButton(SpriteBatch sb, BitmapFont font, float x, float y, float w, float h,
                                    String label, boolean hovered) {
+        drawButton(sb, font, x, y, w, h, label, hovered, true);
+    }
+
+    private static void drawButton(SpriteBatch sb, BitmapFont font, float x, float y, float w, float h,
+                                   String label, boolean hovered, boolean enabled) {
+        if (!enabled) {
+            fill(sb, x, y, w, h, 0.16f, 0.19f, 0.24f, 0.45f);
+            stroke(sb, x, y, w, h, 0.30f, 0.36f, 0.44f, 0.55f);
+            font.setColor(0.62f, 0.66f, 0.72f, 0.90f);
+            drawLabel(sb, font, label, x, y, w, h);
+            return;
+        }
         if (hovered) {
             fill(sb, x, y, w, h, 0.35f, 0.55f, 0.95f, 0.55f);
             stroke(sb, x, y, w, h, 0.75f, 0.88f, 1.0f, 1.0f);

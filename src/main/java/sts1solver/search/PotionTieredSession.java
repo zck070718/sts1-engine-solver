@@ -86,6 +86,12 @@ public final class PotionTieredSession {
     private int nodesDone;
     private int expansionsDone;
     private boolean finished;
+    /**
+     * P9 (user m00711): why the ladder stopped for good -- "tiers" / "cells" / "proven" / "skipped",
+     * "" while it still runs. Gameplay.finishQuick() reads it to tell a real answer from a job that a
+     * 停止 (or a 跳过 of the last tier) cut short; only real answers may enter PlanCache.
+     */
+    private String endWhy = "";
     private volatile boolean stopRequested;
     /**
      * m00448 (user m00448 #1): the job was stopped / its budget ran out with cells left. Everything
@@ -98,6 +104,17 @@ public final class PotionTieredSession {
     /** P7b: the running cell's own time budget / node cap (0 = uncapped), for the log and hint. */
     private long cellBudgetMs;
     private int cellNodesCap;
+
+    /**
+     * P9 (user m00005): one answer per potion tier, for the panel's 切换 button. Index = tier = the
+     * potion ceiling of that tier ({@link #limits}), so 第 i 档 is always "a line that drank exactly
+     * i potions" -- see {@link #mergeTier} for the exact-count rule the user chose (m00273 #1).
+     */
+    private final Solver.Result[] tierResult;
+    /** P9: that tier's search converged; the view may say "done" instead of "current best". */
+    private final boolean[] tierConverged;
+    /** P9: tiers the player skipped with 跳过 (0-based), for the log and the status line. */
+    private final java.util.TreeSet<Integer> skipped = new java.util.TreeSet<Integer>();
 
     public PotionTieredSession(World world, int[] ladder, int layers, long budgetMs, int maxNodes) {
         this.root = world;
@@ -126,6 +143,8 @@ public final class PotionTieredSession {
             Log.info("potion tiers: usable=" + usable + " slots=" + slots
                     + " K=" + k + " tiers=" + this.limits.length);
         }
+        this.tierResult = new Solver.Result[this.limits.length];
+        this.tierConverged = new boolean[this.limits.length];
         this.rungShares = rungShares(this.ladder.length);
         this.cellMode = this.limits.length > 1 && Limits.potionOrderBeam();
     }
@@ -235,6 +254,157 @@ public final class PotionTieredSession {
         this.tier = 0;
         this.rung++;
         return this.rung < this.ladder.length;
+    }
+
+    /**
+     * P9 (user m00273 #1): a tier's answer is only an answer for THAT tier when the line drank exactly
+     * {@code limits[i]} potions. A line that used fewer bottles belongs to a lower tier and is already
+     * shown there; showing it here again would make "第 2 档" look like a 0-potion plan.
+     */
+    private void mergeTier(int i, Solver.Result r) {
+        if (r == null || i < 0 || i >= this.tierResult.length) {
+            return;
+        }
+        if (this.limits[i] != Integer.MAX_VALUE && r.potionsUsed != this.limits[i]) {
+            return;
+        }
+        Solver.Result old = this.tierResult[i];
+        if (old == null || better(r, old)) {
+            this.tierResult[i] = r;
+        }
+    }
+
+    /**
+     * P9 (user m00005): jump ahead with the 跳过 button, keeping what the current tier already found.
+     *
+     * <p>This is NOT {@link #requestStop()}: that one means "the player is done with this job" and
+     * pauses the whole ladder (m00448). Here the job keeps going -- only the running tier's remaining
+     * budget is abandoned (user m00199 #1: "省下的是本档还没花完的时间"), and the next tier starts in
+     * the same call.
+     *
+     * @return true when the job finished because there was no tier left to jump to.
+     */
+    public boolean skipTier() {
+        if (this.finished) {
+            return false;
+        }
+        if (this.limits.length <= 1) {
+            return false;
+        }
+        if (this.paused) {
+            // m00500 (user m00500 #1): skipping a paused job CONTINUES it. The paused tier is about
+            // to be dropped anyway, so nothing has to be resumed -- only the idle span has to be
+            // handed back, or the next tier's budget would be eaten by the time spent paused.
+            long idle = Math.max(0L, System.currentTimeMillis() - this.pausedAt);
+            this.paused = false;
+            this.pausedAt = 0L;
+            this.startedAt += idle;
+            Log.info("potion skip: unpause (m00500) idle=" + idle + "ms");
+        }
+        // A skip supersedes a pending stop: the player just asked to keep going.
+        this.stopRequested = false;
+        int from = this.tier;
+        Solver.Session dropped = this.current;
+        if (dropped != null) {
+            Solver.Result partial = dropped.result();
+            this.mergeTier(from, partial);
+            this.merge(partial);
+            // The frontier is thrown away, so its work has to be folded into the totals here:
+            // nodes() only adds current.nodes() while current is non-null.
+            this.nodesDone += dropped.nodes();
+            this.expansionsDone += dropped.expansions();
+            this.current = null;
+        }
+        this.skipped.add(from);
+        if (this.cellMode) {
+            // m00273 #2: 跳过 in cell mode goes to the next RUNG's tier 0, not to the next tier of
+            // this rung -- the player asked for "the next potion tier", not "the next beam cell".
+            this.tier = 0;
+            this.rung++;
+            if (this.rung >= this.ladder.length) {
+                this.finishAll("skipped");
+                Log.info("potion cell: skip tier=" + from + " (ladder exhausted) skipped=" + this.skipped);
+                return true;
+            }
+            Log.info("potion cell: skip tier=" + from + " -> rung=" + (this.rung + 1) + "/" + this.ladder.length
+                    + " tier=1/" + this.limits.length + " skipped=" + this.skipped);
+            return false;
+        }
+        this.tier = from + 1;
+        if (this.tier >= this.limits.length) {
+            this.finishAll("skipped");
+            Log.info("potion tier: skip tier=" + from + " (ladder exhausted) skipped=" + this.skipped);
+            return true;
+        }
+        this.startTier();
+        Log.info("potion tier: skip from=" + from + " to=" + this.tier
+                + " skipped=" + this.skipped
+                + " left=" + Math.max(0L, this.budgetMs - (System.currentTimeMillis() - this.startedAt)) + "ms");
+        return false;
+    }
+
+    /**
+     * P9: is there a tier left to jump to right now? The same guards as {@link #skipTier()}, plus a
+     * running tier (between tiers the job is momentarily about to start the next one).
+     */
+    public boolean canSkipTier() {
+        // m00500 (user m00500 #1): a paused tier is still a tier -- the player pressed 跳过 to get
+        // PAST it, not to be told there is nothing to skip. Only a finished job, or the moment
+        // between two tiers (no cell running yet), has nothing to jump from.
+        return !this.finished && this.limits.length > 1 && this.current != null;
+    }
+
+    /** P9: how many potion tiers this job has (1 = no tiering, so 跳过/切换 have nothing to do). */
+    public int tiers() {
+        return this.limits.length;
+    }
+
+    public int tierIndex() {
+        return this.tier;
+    }
+
+    public boolean tierRunning(int i) {
+        return this.current != null && !this.finished && !this.paused && this.tier == i;
+    }
+
+    public Solver.Result tierResult(int i) {
+        if (i < 0 || i >= this.tierResult.length) {
+            return null;
+        }
+        Solver.Result done = this.tierResult[i];
+        if (done != null) {
+            return done;
+        }
+        // m00500 (user m00500 #2): a paused or still-running tier has not merged its answer yet
+        // (mergeTier only runs when the tier ends), so its partial best lived only inside the
+        // running session and 切换 reported "无结果" for a tier that HAD produced a line. Show the
+        // tree's current best; the panel labels it "未算完，当前最优", so it is not sold as final.
+        if (this.current != null && this.tier == i) {
+            return this.current.result();
+        }
+        return null;
+    }
+
+    public boolean tierConverged(int i) {
+        return i >= 0 && i < this.tierConverged.length && this.tierConverged[i];
+    }
+
+    public boolean tierSkipped(int i) {
+        return this.skipped.contains(i);
+    }
+
+    /** P9: the panel's running line, e.g. "药水档 2/3（1 瓶）· 已跳过 1 档". */
+    public String tierText() {
+        if (this.limits.length <= 1) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder("药水档 ")
+                .append(this.tier + 1).append('/').append(this.limits.length)
+                .append("（").append(this.limitText(this.tier)).append(" 瓶）");
+        if (!this.skipped.isEmpty()) {
+            sb.append(" · 已跳过 ").append(this.skipped.size()).append(" 档");
+        }
+        return sb.toString();
     }
 
     private void startTier() {
@@ -467,10 +637,15 @@ public final class PotionTieredSession {
         if (this.finished) {
             return;
         }
+        // P9 (user m00711): remember WHY, and mark the answer final only when the ladder itself ran
+        // out of work. "skipped" means the player jumped over the remaining tiers, so the line is the
+        // best of what WAS searched, not a converged answer for this fight -- it must not be cached.
+        this.endWhy = why;
         if (this.best != null) {
             this.best.totalNodes = this.nodesDone;
             this.best.totalExpansions = this.expansionsDone;
             this.best.passes = Math.max(1, this.tiersRan);
+            this.best.terminal = !"skipped".equals(why);
         }
         if (this.cellMode) {
             Log.info("potion tiers: cells=" + totalCells() + " ran=" + this.tiersRan
@@ -478,13 +653,15 @@ public final class PotionTieredSession {
                     + " why=" + why
                     + " baselineNet=" + (this.baseline == null ? -1 : Solver.netOf(this.baseline))
                     + " bestNet=" + (this.best == null ? -1 : Solver.netOf(this.best))
-                    + " bestPotions=" + (this.best == null ? -1 : this.best.potionsUsed));
+                    + " bestPotions=" + (this.best == null ? -1 : this.best.potionsUsed)
+                    + " skipped=" + this.skipped);
         } else if (this.limits.length > 1) {
             Log.info("potion tiers: tiers=" + this.limits.length + " ran=" + (this.tier + 1)
                     + " bestTier=" + this.bestTier + " why=" + why
                     + " baselineNet=" + (this.baseline == null ? -1 : Solver.netOf(this.baseline))
                     + " bestNet=" + (this.best == null ? -1 : Solver.netOf(this.best))
-                    + " bestPotions=" + (this.best == null ? -1 : this.best.potionsUsed));
+                    + " bestPotions=" + (this.best == null ? -1 : this.best.potionsUsed)
+                    + " skipped=" + this.skipped);
         }
         this.finished = true;
     }
@@ -494,6 +671,8 @@ public final class PotionTieredSession {
             this.baseline = r;
         }
         this.merge(r);
+        this.mergeTier(this.tier, r);
+        this.tierConverged[this.tier] = true;
         this.logTier(r);
         this.current = null;
         if (this.stopRequested) {
@@ -527,6 +706,8 @@ public final class PotionTieredSession {
                     + " cells=" + (cellIndex() + 1) + "/" + totalCells());
         }
         this.merge(r);
+        this.mergeTier(this.tier, r);
+        this.tierConverged[this.tier] = true;
         this.logCell(r);
         this.current = null;
         if (this.stopRequested) {
@@ -593,6 +774,11 @@ public final class PotionTieredSession {
 
     public boolean finished() {
         return this.finished;
+    }
+
+    /** P9 (user m00711): why the ladder ended ("" while it still runs). */
+    public String endWhy() {
+        return this.endWhy;
     }
 
     public Solver.Result result() {

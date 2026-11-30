@@ -155,7 +155,7 @@ indistinguishable from "no plan":
   panel draw at all";
 * HUD draw failures are now LOGGED with the exception (they used to be swallowed).
 
-### "Cards turn black after F8"
+### "Cards turn black after 计算"（当时按的是 F8；该键已于 2026-11-13 删除，现行入口是面板「计算」）
 
 `ClonePolicy.denyRecurse()` refuses to walk into `com.badlogic.gdx.graphics.*` so the cloner never
 descends into textures. `Color` lives in that package and is a **mutable value holder**, not a

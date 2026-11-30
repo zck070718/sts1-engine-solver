@@ -32,7 +32,7 @@ public final class DeepBudget {
      * moving worldline count the search is making progress, and he is willing to wait. A literal
      * {@code Long.MAX_VALUE} would overflow every "budget * share / 100" inside the search, so this
      * is a large-but-safe number -- 1e9 ms is about 11.5 days, far past any real session, and the
-     * search still stops on its own when the frontier runs out, when F8 is pressed, or when the
+     * search still stops on its own when the frontier runs out, when 计算 is pressed, or when the
      * 计算 button is clicked a second time (B143: 停止 is no longer a separate button).
      */
     public static final long UNLIMITED = 1000000000L;
