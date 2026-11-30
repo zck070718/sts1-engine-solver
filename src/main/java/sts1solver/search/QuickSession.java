@@ -386,6 +386,19 @@ public final class QuickSession {
      * the 跳过/切换 buttons out (user m00432).
      */
     public boolean skipTier() {
+        return this.skipTier0(false);
+    }
+
+    /**
+     * m01680 (user m01680 #1): 跳过 pressed on a STOPPED job -- jump one tier and stay stopped.
+     * The parked tree is not thrown away, so every tier answer it holds survives (user m01591);
+     * only the next 计算 starts the new tier for real.
+     */
+    public boolean skipTierHolding() {
+        return this.skipTier0(true);
+    }
+
+    private boolean skipTier0(boolean hold) {
         if (this.finished) {
             return false;
         }
@@ -398,7 +411,7 @@ public final class QuickSession {
             if (!this.session.canSkipTier()) {
                 return false;
             }
-            ended = this.session.skipTier();
+            ended = hold ? this.session.skipTierHolding() : this.session.skipTier();
             now = this.session.result();
         } else if (this.portfolio != null) {
             if (!this.portfolio.canSkipTier()) {
@@ -407,7 +420,7 @@ public final class QuickSession {
             // P9 (user m00711): PortfolioSession.skipTier() answers "the ladder ran out", NOT "the
             // press was handled". Reading the old unconditional true as "ended" finished the job on
             // every 跳过, so the freshly built next tier was never advanced (B225).
-            ended = this.portfolio.skipTier() && this.portfolio.finished();
+            ended = this.portfolio.skipTier(hold) && this.portfolio.finished();
             now = this.portfolio.result();
         } else {
             return false;
@@ -428,6 +441,13 @@ public final class QuickSession {
             this.best = now;
             this.stampTotals();
             this.finished = true;
+        } else if (hold) {
+            // m01680: the child was un-paused by its own skip; put the stop back so the panel keeps
+            // saying 已停止 and nothing runs until the player asks. The idle span above was already
+            // handed back, so the next tier's budget does not pay for the time spent stopped.
+            this.paused = true;
+            this.pausedAt = System.currentTimeMillis();
+            Log.info("quick skip (held): tier=" + this.tierIndex() + " still paused");
         }
         return true;
     }

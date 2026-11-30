@@ -344,3 +344,21 @@
 **代价 / 风险 / 影响**：见 `PLAN-BUGS.md` B228。要点：不限时单档可很久（玩家可用「跳过」或改秒数）；proven 短路保持原样；不改 UI 与缓存键。
 
 **回滚**：删除上述三处改动即可恢复 1.0.22 行为（档位再次被 4e8 截断）。
+
+
+## 15. 暂停中跳过：原地跳档、保持暂停（B229，user m01680 / m01692）
+
+**目的**：跳过按钮在「已停止（保留现场）」状态下不再销毁搜索结果——它把药水阶梯往前挪一档，任务仍然暂停，只有「计算」才真正开算（user m01680 的原话诉求）。
+
+**原来怎样**：`Gameplay.skipTier()` 在 `quick==null && parked!=null` 时按 D4 直接 `releaseParked()`，整棵暂停树（含 `tierResult[0..]`）被销毁，只留下一个「按了几次」的计数器；下一次「计算」`clearTierViews()` 清空视图表并从头建任务，排队计数又把新任务的档 0/1 瞬间跳掉。结果：跳过过的档永远显示「无结果（已跳过，未计算）」，且按一次只前进一档（相对旧 base 计数）。
+
+**改后怎样**：
+1. `PotionTieredSession.skipTier(boolean hold)` / `skipTierHolding()`：复用现有 unpause→merge 部分最优→`tier+1`→`startTier()`（cell 模式 `startCell()`），末尾 `pause("hold")` 把新档立刻挂起；阶梯走完仍返回 true。
+2. `Solver.PortfolioSession.skipTier(boolean hold)`：转发给内层阶梯。
+3. `QuickSession.skipTier0(boolean hold)` / `skipTierHolding()`：沿用 m00500 的 idle 归还，hold 时收尾恢复 `paused/pausedAt`，日志 `quick skip (held): tier=N still paused`。
+4. `Gameplay.skipTier()`：`parked` 分支调 `parked.skipTierHolding()`，`captureTierViews(parked)`，状态「已跳到第N档（仍暂停 · 点「计算」继续）」；`parked` 保持不释放。阶梯真的走完才 `releaseParked`。
+5. `applyArmedTierSkips()`：排队跳过按绝对档号 `want = tierSkipBase + tierSkipArmed` 执行，直到 `job.tierIndex() >= want`（修 20:52:40 那次「按一次只到第 1 档」）。
+
+**实战例子**（三档）：第 1 档算 2 分钟有最优 → 点「计算」暂停 → 树进 `parked`，状态「已停止（保留现场）」→ 点「跳过」→ 状态「已跳到药水档 2/3（1 瓶）（仍暂停 · 点「计算」继续）」，第 1 档结果不变 → 再点「跳过」→ 第 3 档 → 点「计算」从第 3 档继续，不重开、不清表。
+
+**回滚**：恢复 `Gameplay.skipTier()` 的 `releaseParked` 分支、删除三个 `skipTierHolding` 与 `hold` 参数即可（搜索层无持久状态变更）。

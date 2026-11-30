@@ -285,6 +285,23 @@ public final class PotionTieredSession {
      * @return true when the job finished because there was no tier left to jump to.
      */
     public boolean skipTier() {
+        return this.skipTier(false);
+    }
+
+    /**
+     * m01680 (user m01680 #1): 跳过 on a PAUSED tree -- jump one tier and stay paused.
+     *
+     * <p>The panel keeps the parked tree; throwing it away to "queue" the press lost every tier
+     * answer it already held (user m01591). Here the ladder advances IN PLACE: the skipped tier's
+     * remaining budget is abandoned, the next tier is built, and the job is paused again before a
+     * single node runs -- so the next 计算 resumes exactly there, and 切换 still shows the answers
+     * the earlier tiers produced.
+     */
+    public boolean skipTierHolding() {
+        return this.skipTier(true);
+    }
+
+    private boolean skipTier(boolean hold) {
         if (this.finished) {
             return false;
         }
@@ -328,6 +345,12 @@ public final class PotionTieredSession {
             }
             Log.info("potion cell: skip tier=" + from + " -> rung=" + (this.rung + 1) + "/" + this.ladder.length
                     + " tier=1/" + this.limits.length + " skipped=" + this.skipped);
+            if (hold) {
+                // m01680: build the next cell so the paused job still has a tier to show and to skip
+                // again, then stop it before any slice runs.
+                this.startCell();
+                this.pause("hold");
+            }
             return false;
         }
         this.tier = from + 1;
@@ -340,6 +363,11 @@ public final class PotionTieredSession {
         Log.info("potion tier: skip from=" + from + " to=" + this.tier
                 + " skipped=" + this.skipped
                 + " left=" + Math.max(0L, this.budgetMs - (System.currentTimeMillis() - this.startedAt)) + "ms");
+        if (hold) {
+            // m01680: the new tier exists but has not run; park it again (pause() ignores an
+            // already-paused job, e.g. when startTier() ran out of budget and paused on its own).
+            this.pause("hold");
+        }
         return false;
     }
 

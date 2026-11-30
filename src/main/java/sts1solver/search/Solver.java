@@ -5993,13 +5993,18 @@ public final class Solver {
 
         /** P9: jump the running tier; true means the ladder ran out and this job is over. */
         public boolean skipTier() {
+            return this.skipTier(false);
+        }
+
+        /** m01680: same jump, but the ladder stays paused; see PotionTieredSession.skipTierHolding. */
+        public boolean skipTier(boolean hold) {
             if (this.finished || this.current == null || !this.current.canSkipTier()) {
                 return false;
             }
             // m00500: advance() forwards a pending stop to the running tier on every slice, so a skip
             // that left it set would stop the NEW tier on its first slice ("按下跳过就停了").
             this.stopRequested = false;
-            if (this.current.skipTier()) {
+            if (hold ? this.current.skipTierHolding() : this.current.skipTier()) {
                 // No tier left: the job finished with what the earlier tiers produced.
                 this.finished = true;
             }

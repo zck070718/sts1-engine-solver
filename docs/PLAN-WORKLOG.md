@@ -3367,3 +3367,19 @@ user m00005「查看最新日志，分析内存占用过大的原因」→ m0043
 - 改动：`search/PotionTieredSession.java`（startTier/startCell 直传 `DeepBudget.UNLIMITED`）、`search/Solver.java`（`Session.resume` 抬节点上限一段）。
 - 构建：BUILD OK 1,368,802 B / 576 entries / 151 源文件；INSTALL OK；sha256 `E3FD6F6DF295CD04CD862649A1AE3312141E3542DCD40C97AFBC410DA5C79ED2`；版本 1.0.23。
 - 未跑门禁（user m00732 自测口径）。细节见 `PLAN-BUGS.md` B228、`PLAN-P9.md` §14。
+
+
+## 2026-11-30 修复 B229（暂停中跳过销毁暂停树）· 保持暂停的原地跳档
+
+- 根因：暂停树在 `parked` 时按跳过走 D4 `releaseParked()` → `tierResult` 全丢；下次计算 `clearTierViews()` + 新任务瞬间跳档 → 跳过过的档永远「无结果」。排队跳过还是「按几次」而非绝对档号。
+- 改动：`search/PotionTieredSession.java`（`skipTier(boolean hold)` + `skipTierHolding()`，新档建好后 `pause("hold")`）、`search/Solver.java`（`PortfolioSession.skipTier(boolean hold)` 转发）、`search/QuickSession.java`（`skipTier0(boolean hold)` + `skipTierHolding()`，hold 时恢复暂停标记）、`Gameplay.java`（`parked` 分支原地跳档不释放、`applyArmedTierSkips` 改绝对档号 `want`）。
+- 构建：BUILD OK 1,369,403 B / 576 entries / 151 源文件；INSTALL OK；sha256 `94EAFF2E9E848CEFB15D26CE1C85FC5B1B758B37059E6410E69DF88CA81DB52F`；版本仍为 1.0.23（本次未发版）。
+- 未跑门禁（user m00732 自测口径）。细节见 `PLAN-BUGS.md` B229、`PLAN-P9.md` §15。
+
+
+## 2026-11-30 发布 1.0.24（B229 暂停中跳过）
+
+- 版本：`resources/ModTheSpire.json` 1.0.23→1.0.24；BUILD OK 1,369,404 B / 576 entries / 151 源文件（sha256 `84EA3562A6EE3EBCA22C6B7A8C71F68FB3BF5BBB78EBDFA2CF84632696EBD45F`）。
+- 本机 `mods` 替换被拒：游戏正在运行（java pid 21352），`tools\install.ps1 -SkipBuild` 输出 `REFUSING ... locked by a running game`；关掉游戏与 ModTheSpire 后重跑该脚本即可。
+- 工坊（3839053516）：`content\sts1-engine-solver.jar` 换 1,369,404 B；`config.json`（GBK/936、5,834 B、备份 `config.json.bak-20261130-2135`）更新「药水档位可跳过」条目、版本行 1.0.24、`changeNote` 1.0.24。上传输出 `Successfully updated workshop item!`。
+- GitHub：本次提交跟随推送。

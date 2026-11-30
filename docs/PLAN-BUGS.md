@@ -5859,3 +5859,17 @@ src/main/java/sts1solver/drive/Driver.java：
 - **风险**：proven 短路未改——档 0 零损耗且证优时，档 1/2 仍不跑（P9 设计，不是本 bug）；`resume` 每次续一段节点，极端板子可一直续（由玩家手动控制）；未跑门禁。
 - **对 mod 的影响**：面板按钮、自动出牌、缓存键均不变；「切换」在档 1/2 开始有内容；「秒数=不限」的语义变成真不限。
 - **验证**：BUILD OK 1,368,802 B（151 源文件 / 576 entries）/ INSTALL OK，sha256 `E3FD6F6DF295CD04CD862649A1AE3312141E3542DCD40C97AFBC410DA5C79ED2`。实机观察点：`potion tier: start tier=1/2`、末段加宽行出现 `cap=+0` 或不再出现 cap、结束行 `potion tiers: tiers=3 ran=3`。
+
+
+---
+
+## B229 暂停中按「跳过」销毁整棵暂停树，第 1/2 档的成果被当成「没算」（user m01591 / m01680 / m01692，2026-11-30，**已实现并安装，待实机**）
+
+- **现象**：第 1 档算了一段时间、有「当时最优」，点「跳过」到第 2 档后按「切换」回到第 1 档，显示「第1档（0 瓶）：无结果（已跳过，未计算）」；再点一次跳过又消失一份成果。
+- **日志证据**（solver.log，20:50–20:52）：`potion tier: skip from=0 to=1 skipped=[0]`（运行中跳过正常，档 0 的部分最优已由 `mergeTier(0, partial)` 存下）→ `solve: QUICK ... reason=stopped` → `quick search: PAUSED (m00448), tree kept`（进 `parked`）→ 再按跳过 → `parked search released (m00448): a 跳过 press was queued for the next search` + `quick skip queued ... base=1 target=2` → `potion tier: start tier=0/2` 后 4 ms 就 `start tier=1/2`（新任务被排队计数跳掉档 0）→ 切换即「无结果」。
+- **根因（三件事叠加）**：①`Gameplay.skipTier()` 在无运行任务、只有 `parked` 时走 D4：`releaseParked()` 销毁整棵树（连同 `tierResult[0..]`），只把「按了几次」记进 `tierSkipArmed`；②下一次「计算」`startQuickSolve()` 先 `clearTierViews()`，视图表也清空；③新任务从档 0 建起，`applyArmedTierSkips()` 4 ms 内就把它跳掉，`tierResult[0]` 永远为空、`tierSkipped[0]=true`。另外排队语义是「按几次跳几档」而不是绝对档号，日志 20:52:40 出现「按一次只到第 1 档」。
+- **修法**：①`search/PotionTieredSession.java`：`skipTier()` 拆成 `skipTier(boolean hold)` + 新公开 `skipTierHolding()`；hold 时照旧丢弃本档剩余预算、merge 部分最优、`tier+1`、`startTier()`（cell 模式 `startCell()`），随后 `pause("hold")` 立刻把新档挂起，一个节点都不跑。②`search/Solver.java`：`PortfolioSession.skipTier(boolean hold)` 转发。③`search/QuickSession.java`：`skipTier()` 拆成 `skipTier0(boolean hold)`，新增 `skipTierHolding()`；沿用 m00500 的 idle 补偿，hold 时收尾把 `paused/pausedAt` 重新置回，日志 `quick skip (held): tier=N still paused`。④`Gameplay.skipTier()`：`quick==null && parked!=null` 时不再 `releaseParked`+排队，改为 `parked.skipTierHolding()` → `captureTierViews(parked)` → 状态「已跳到第N档（仍暂停 · 点「计算」继续）」，树继续留在 `parked`；`applyArmedTierSkips()` 的排队跳过改为按**绝对档号** `want = tierSkipBase + tierSkipArmed` 循环，直到 `job.tierIndex() >= want`。
+- **代价**：三处约 60 行；无新增状态字段（hold 只是「建好下一档立刻暂停」），内存与暂停态相同；暂停中跳过不消耗节点，只有点「计算」后才花预算。排队路径多一次整数比较。
+- **风险**：①`pause("hold")` 会对刚建的空档做一次 `merge(current.result())`，该结果为空/未定型时 merge 有 null 守卫（`PotionTieredSession.merge` 首行判空），不会写脏 best；②cell 模式下 hold 会先 `startCell()` 再暂停，若该 cell 预算已耗尽则 `startCell()` 自己 `pause("time")`，`pause("hold")` 直接返回，不会双暂停；③暂停中连续跳档会连续建/丢空 Session，每档一条 `potion tier: start` 日志，属预期噪声；④本次未改 proven 短路，档 0 证优时后档仍不跑（P9 既有设计）。
+- **对 mod 的影响**：面板在暂停后按跳过仍显示暂停，档位行前进一档；「切换」能看已算过的档且不再出现「已跳过，未计算」；只有「计算」才开算；自动出牌、缓存键、深搜不受影响。暂停树保留到战斗结束/TTL（与现有暂停一致）。
+- **验证**：首轮 BUILD OK 1,369,403 B / INSTALL OK（sha256 `94EAFF2E…B52F`）；发布 1.0.24 重新构建 1,369,404 B（sha256 `84EA3562A6EE3EBCA22C6B7A8C71F68FB3BF5BBB78EBDFA2CF84632696EBD45F`），本机 mods 因游戏运行未替换（关游戏后跑 `tools\install.ps1 -SkipBuild`），工坊已更新。未跑 `tools/run.ps1`（user m00732 自测口径）。实机观察点：暂停后按跳过出现 `quick skip (held): tier=1 still paused`、状态行含「仍暂停」、切换第 1 档仍显示「未算完，当前最优」。

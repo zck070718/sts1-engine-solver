@@ -639,6 +639,33 @@ public final class Gameplay {
             Hud.set(lines());
             return;
         }
+        // m01680 (user m01680 #1): a STOPPED job is skipped in place. The old path released the
+        // parked tree and only queued a counter, so every tier answer it held was destroyed and the
+        // next search started over (user m01591: 跳一次，第 1 档的最优就没了). Now the ladder moves
+        // one tier forward and stays paused; only 计算 starts it.
+        if (parked != null) {
+            if (!parked.canSkipTier()) {
+                status = "没有可跳过的档位（暂停中 · 点「计算」继续，或先切换查看已有档位）";
+                Hud.set(lines());
+                return;
+            }
+            if (parked.skipTierHolding()) {
+                tierViewIdx = -1;
+                captureTierViews(parked);
+                if (parked.finished()) {
+                    status = "阶梯已走完：" + parked.tierText();
+                    Gameplay.releaseParked("the held 跳过 press ran the ladder out");
+                } else {
+                    status = "已跳到" + parked.tierText() + "（仍暂停 · 点「计算」继续）";
+                }
+                Hud.set(lines());
+                Log.info("quick skip (held): " + parked.tierText());
+                return;
+            }
+            status = "跳过没有生效（档位刚变化），再点一次";
+            Hud.set(lines());
+            return;
+        }
         int base = tierSkipBase >= 0 ? tierSkipBase : Gameplay.tierIndexNow();
         if (base < 0) {
             base = 0;
@@ -701,8 +728,13 @@ public final class Gameplay {
             return;
         }
         job.advance(4L);
+        // m01680: the queued presses name an ABSOLUTE tier (base + presses). Counting presses alone
+        // started a fresh job at tier 0 and spent them there: one press landed on 第 2 档 and the
+        // player had to press again (2026-11-30 20:52:40 log).
+        int want = tierSkipBase >= 0 ? tierSkipBase + tierSkipArmed : -1;
         int guard = 0;
-        while (tierSkipArmed > 0 && guard++ < 64 && !job.finished() && job.canSkipTier()) {
+        while (tierSkipArmed > 0 && (want < 0 || job.tierIndex() < want)
+                && guard++ < 64 && !job.finished() && job.canSkipTier()) {
             if (!job.skipTier()) {
                 break;
             }
