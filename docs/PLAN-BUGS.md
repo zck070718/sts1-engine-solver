@@ -5845,3 +5845,4 @@ src/main/java/sts1solver/drive/Driver.java：
 - **对 mod 的影响**：面板 SL 后首屏立刻有计划与档位表（`tierLine` 显示「药水档 N 档（SL 前缓存）」）；自动出牌在快照命中时要求 `planVerified`；其它 mod 无交互。
 - **验证**：`PLAN-P9.md` §13.8 的 8 条；日志 grep `plan cache (B227)` 可见 `stored the ladder's final answer` / `stored a tier snapshot` / `not stored -- no complete line`，以及 `the snapshot was already shown on this board; consumed it and searching again`。
 - **回滚**：`PLAN-P9.md` §13.9。
+- **发布（user m01218，1.0.22）**：`resources/ModTheSpire.json` `version` 1.0.21→1.0.22；`docs/WORKSHOP-DESCRIPTION.md` 版本行与 1.0.22 说明（含跳过/切换/重算/复制计划与 B225–B227）；重新构建 → **1,368,626 B**、sha256 `DFF8F3E8DD1F53B93345B6A7188302005ACFA81078594A721814959D1D198503`；工坊暂存 jar 换成本包，`config.json`（GBK/936 无 BOM、6,112 B、备份 `config.json.bak-20261130`）同步 description 与 changeNote；上传 → `Successfully updated workshop item!`（条目 3839053516）；Git 提交 `a9825a4` 已推送。本机 `mods` 未替换（游戏占用，`install.ps1` 拒绝）。

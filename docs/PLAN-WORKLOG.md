@@ -3350,3 +3350,13 @@ user m00005「查看最新日志，分析内存占用过大的原因」→ m0043
 - **风险**：停止时屏幕线（未算完）与 SL 后回放的线（完整线最优）可能不同；若某条 SL 复用同一 `AbstractPlayer`，第二次 SL 会被当「已显示」而需重算一次（改 `shownFor` 判据即可）；快照消费后不可恢复。
 - **影响**：SL 后首屏立刻有计划与档位表；自动出牌命中快照要求 `planVerified`；其它 mod 无交互。
 - **文档**：`PLAN-P9.md` §13（判据/改法/行为/代价/风险/影响/实测 8 条/回滚）、`PLAN-BUGS.md` B227（并在 B226 的修法行标注被修订）、`PLAN.md` P9 行与 bug 总表 B227 行。
+
+## 2026-11-30 发布 1.0.22：P9 跳过/切换/重算/复制计划 + B225–B227（user m01218）
+
+- **版本**：`resources/ModTheSpire.json` `version` 1.0.21→1.0.22（jar 内 `/sts1-engine-solver.version` 已核对为 1.0.22）；`docs/WORKSHOP-DESCRIPTION.md` 当前版本行改 1.0.22，新增 1.0.22 说明一条，功能列表补「药水档位可跳过」「一键重算」「复制计划」，使用方法补第 7 条。
+- **构建**：`tools\build.ps1` → 151 源文件、576 entries、**1,368,626 B**、BUILD OK；sha256 `DFF8F3E8DD1F53B93345B6A7188302005ACFA81078594A721814959D1D198503`。未跑门禁（用户自测口径）。
+- **安装（本机）**：`tools\install.ps1 -SkipBuild` 被拒绝——`D:\Steam\steamapps\common\SlayTheSpire\mods\sts1-engine-solver.jar` 被运行中的 java（pid 26444）占用。**未替换本机 mods**；关掉游戏与 ModTheSpire 后重跑该脚本即可。
+- **工坊（条目 3839053516）**：暂存 jar 换成 1,368,626 B 新包；`config.json`（GBK/936 无 BOM、**6,112 B**、备份 `config.json.bak-20261130`）同步 description（版本行 + 3 条功能 + 1 条用法）与 `changeNote`（1.0.22 说明）。13:02 上传 → `Successfully updated workshop item!`。
+- **GitHub**：提交 `a9825a4`（31 文件、+1932/−224），`tools/push-github.ps1` → `PUSH OK`，`git ls-remote` 复核 `a9825a49ba3c32e37207164c6765c92dd87a136f` = master。
+- **未做**：未跑 `tools/run.ps1` 门禁；未替换本机 mods（见上）。1.0.22 的实机验收仍按 `PLAN-P9.md` §12.6 与 §13.8 共 16 条执行。
+
