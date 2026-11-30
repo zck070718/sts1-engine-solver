@@ -318,3 +318,29 @@
 - 缓存：`finishQuick` 改回 `(!wasPaused || snapshotAnswer)`、`cacheFits` 删 `terminal` 判断。
 - 两键：`IDS/LABELS` 删 `recompute`/`copy`，`Panel.activate`/`enabledFor` 删两分支，`Probe` S64 回 12 项。
 
+
+## 14. B228：不限哨兵穿透档位 + resume 抬节点上限（user m01320 / m01352 / m01454 / m01470，2026-11-30）
+
+**目的**：修「三奴隶贩子算完后第 2/3 档没有计划」。不是没保存，是档 1/2 根本没启动。
+
+**原来怎样**：面板「秒数=不限」以哨兵 `DeepBudget.UNLIMITED = 1e9` 表示；`startTier()` 却按份额乘法把它变成 `0.4 × 1e9 = 4e8`。下游 `Solver.widenToNextRung()` 用 `unlimited(budgetMs)` 判断「末段加宽梁免节点上限」，4e8 判假 ⇒ 末段被套 B171 的 2× 窄档上限；走满即 `reason=nodes` 暂停；`advance()` 把单档暂停当成整个任务暂停，档 1/2 从未 `startTier`；`resume()` 又不抬 `maxNodes`，再点「计算」原地撞墙。
+
+**改后怎样**：
+1. `PotionTieredSession.startTier()`：`long b = DeepBudget.unlimited(this.budgetMs) ? DeepBudget.UNLIMITED : max(300, min(share * budget, left));`
+2. `PotionTieredSession.startCell()`：同样处理（cell 模式虽然不设节点上限，但时间份额也不应稀释哨兵）。
+3. `Solver.Session.resume(long extraMs)`：追加
+   ```java
+   if (this.maxNodes > 0 && this.nodes >= this.maxNodes) {
+       int slice = Math.max(20000, this.maxNodes - this.nodesAtRungStart);
+       this.maxNodes = this.nodes + slice;
+       this.nodeBudget = this.maxNodes;
+       Log.info("resume (m00448): node wall lifted cap=+" + slice + " maxNodes=" + this.maxNodes);
+   }
+   ```
+   位置：清完 `paused/done` 与 `budgetMs` 之后、`parkedCapMs` 复位之前。
+
+**实战例子**：三奴隶贩子（A20，P 63/66）。改前：18:58 定 cap=113,022 → 19:03 末段 4/4 得 `maxNodes=395,577` → 19:05 走满暂停 → 档 1/2 无结果。改后：档 0 末段 `noCap=true`、`maxNodes=0`，跑到自然收敛后 `startTier(1)`、`startTier(2)`，三档各有结果。
+
+**代价 / 风险 / 影响**：见 `PLAN-BUGS.md` B228。要点：不限时单档可很久（玩家可用「跳过」或改秒数）；proven 短路保持原样；不改 UI 与缓存键。
+
+**回滚**：删除上述三处改动即可恢复 1.0.22 行为（档位再次被 4e8 截断）。

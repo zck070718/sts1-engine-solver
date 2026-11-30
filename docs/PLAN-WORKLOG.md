@@ -3360,3 +3360,10 @@ user m00005「查看最新日志，分析内存占用过大的原因」→ m0043
 - **GitHub**：提交 `a9825a4`（31 文件、+1932/−224），`tools/push-github.ps1` → `PUSH OK`，`git ls-remote` 复核 `a9825a49ba3c32e37207164c6765c92dd87a136f` = master。
 - **未做**：未跑 `tools/run.ps1` 门禁；未替换本机 mods（见上）。1.0.22 的实机验收仍按 `PLAN-P9.md` §12.6 与 §13.8 共 16 条执行。
 
+
+## 2026-11-30 修复 B228（二三档无计划）并发布 1.0.23
+
+- 根因：不限哨兵 1e9 被档位份额乘成 4e8 ⇒ 末段 B171 节点上限生效 ⇒ 单档暂停被当成整条阶梯暂停 ⇒ 档 1/2 从未启动；resume 不抬 `maxNodes`。
+- 改动：`search/PotionTieredSession.java`（startTier/startCell 直传 `DeepBudget.UNLIMITED`）、`search/Solver.java`（`Session.resume` 抬节点上限一段）。
+- 构建：BUILD OK 1,368,802 B / 576 entries / 151 源文件；INSTALL OK；sha256 `E3FD6F6DF295CD04CD862649A1AE3312141E3542DCD40C97AFBC410DA5C79ED2`；版本 1.0.23。
+- 未跑门禁（user m00732 自测口径）。细节见 `PLAN-BUGS.md` B228、`PLAN-P9.md` §14。

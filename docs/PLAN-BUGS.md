@@ -5846,3 +5846,16 @@ src/main/java/sts1solver/drive/Driver.java：
 - **验证**：`PLAN-P9.md` §13.8 的 8 条；日志 grep `plan cache (B227)` 可见 `stored the ladder's final answer` / `stored a tier snapshot` / `not stored -- no complete line`，以及 `the snapshot was already shown on this board; consumed it and searching again`。
 - **回滚**：`PLAN-P9.md` §13.9。
 - **发布（user m01218，1.0.22）**：`resources/ModTheSpire.json` `version` 1.0.21→1.0.22；`docs/WORKSHOP-DESCRIPTION.md` 版本行与 1.0.22 说明（含跳过/切换/重算/复制计划与 B225–B227）；重新构建 → **1,368,626 B**、sha256 `DFF8F3E8DD1F53B93345B6A7188302005ACFA81078594A721814959D1D198503`；工坊暂存 jar 换成本包，`config.json`（GBK/936 无 BOM、6,112 B、备份 `config.json.bak-20261130`）同步 description 与 changeNote；上传 → `Successfully updated workshop item!`（条目 3839053516）；Git 提交 `a9825a4` 已推送。本机 `mods` 未替换（游戏占用，`install.ps1` 拒绝）。
+
+---
+
+## B228 二三档无计划：末段加宽梁被 2× 节点上限截断，整条药水阶梯停在档 0（user m01320 / m01352 / m01454 / m01470，2026-11-30，**已实现并安装，待实机**）
+
+- **现象**：三奴隶贩子（A20，P 63/66，digest c5035a08）算完后切换档位，只有第 1 档有路线，第 2/3 档「无结果」；面板写着「秒数=不限」，计算却在 395,577 节点处暂停，此后点「计算」也不推进。
+- **日志证据**：`potion tier: start tier=0/2 ... budgetMs=400000000 firstNodes=0`；`19:03:10 widening in place (B177): rung=4/4 beam=128 layer=32 nodes=282555 cap=+113022`；`19:05:33 paused (m00448): reason=nodes nodes=395577`（282,555 + 113,022 正好吻合）；`potion job paused (m00448): why=cell cell=1/12`；`potion tiers: tiers=3 ran=1 why=...`。
+- **根因（三条叠加）**：① P9 把总预算按份额切给各档（tier0 = 0.4）⇒ 档内 `budgetMs = 4e8`；而「不限」是哨兵 `DeepBudget.UNLIMITED = 1e9`（`ui/DeepBudget.java:38`），`Solver.widenToNextRung()`（`Solver.java:5554`）的 `noCap = lastRung && unlimited(budgetMs)` 因此恒 false，末段加宽梁被套上 B171 的 2× 窄档节点上限。② 撞墙 ⇒ 内层 `Solver.Session` `reason=nodes`、`paused`；`PotionTieredSession.advance()`（759-761 行）把整个任务 `pause("cell")`，档 1/2 从未 `startTier`。③ `Solver.Session.resume()`（5626-5651 行）只加时间、不抬 `maxNodes`，恢复后第一步立刻再撞墙。
+- **修法**：`PotionTieredSession.startTier()` 与 `startCell()`：`DeepBudget.unlimited(this.budgetMs)` 为真时 `b = DeepBudget.UNLIMITED`（哨兵原样下传，不再乘份额）；`Solver.Session.resume()`：`maxNodes > 0 && nodes >= maxNodes` 时按 `max(20000, maxNodes - nodesAtRungStart)` 抬一段节点上限，并同步 `nodeBudget`。
+- **代价**：秒数=不限时每档都能跑到自然收敛，单档耗时可能从几分钟变十几分钟以上；末段不再有节点上限，前沿内存回到既有「不限」搜索的水平。
+- **风险**：proven 短路未改——档 0 零损耗且证优时，档 1/2 仍不跑（P9 设计，不是本 bug）；`resume` 每次续一段节点，极端板子可一直续（由玩家手动控制）；未跑门禁。
+- **对 mod 的影响**：面板按钮、自动出牌、缓存键均不变；「切换」在档 1/2 开始有内容；「秒数=不限」的语义变成真不限。
+- **验证**：BUILD OK 1,368,802 B（151 源文件 / 576 entries）/ INSTALL OK，sha256 `E3FD6F6DF295CD04CD862649A1AE3312141E3542DCD40C97AFBC410DA5C79ED2`。实机观察点：`potion tier: start tier=1/2`、末段加宽行出现 `cap=+0` 或不再出现 cap、结束行 `potion tiers: tiers=3 ran=3`。

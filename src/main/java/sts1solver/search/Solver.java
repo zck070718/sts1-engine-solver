@@ -5643,6 +5643,16 @@ public final class Solver {
                     }
                 }
             }
+            // B228 (user m01470): a job paused on its node wall resumes with nodes == maxNodes, so the
+            // very first step of the new round hit the same wall and paused again -- "计算" looked dead
+            // and the ladder never reached the next potion tier. Hand the rung a fresh slice of the
+            // same size instead of reusing the spent cap.
+            if (this.maxNodes > 0 && this.nodes >= this.maxNodes) {
+                int slice = Math.max(20000, this.maxNodes - this.nodesAtRungStart);
+                this.maxNodes = this.nodes + slice;
+                this.nodeBudget = this.maxNodes;
+                Log.info("resume (m00448): node wall lifted cap=+" + slice + " maxNodes=" + this.maxNodes);
+            }
             this.parkedCapMs = -1L;
             this.parkedSpentMs = 0L;
             Log.info("resume (m00448): +" + extraMs + "ms layer=" + this.layer + " nodes=" + this.nodes

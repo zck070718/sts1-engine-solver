@@ -410,7 +410,13 @@ public final class PotionTieredSession {
     private void startTier() {
         long elapsed = System.currentTimeMillis() - this.startedAt;
         long left = Math.max(300L, this.budgetMs - elapsed);
-        long b = Math.max(300L, Math.min((long)(this.shares[this.tier] * this.budgetMs), left));
+        // B228 (user m01470): "unlimited" is the sentinel 1e9; slicing it by the tier share turned it
+        // into 4e8, so Solver.widenToNextRung() no longer saw the job as unlimited and put the B171
+        // 2 * narrow node cap on the LAST rung -- the ladder then paused there instead of moving on to
+        // the next tier, and the panel showed no plan for tiers 1/2. Pass the sentinel through.
+        long b = sts1solver.ui.DeepBudget.unlimited(this.budgetMs)
+                ? sts1solver.ui.DeepBudget.UNLIMITED
+                : Math.max(300L, Math.min((long)(this.shares[this.tier] * this.budgetMs), left));
         int[] beams = new int[this.ladder.length];
         for (int i = 0; i < beams.length; i++) {
             beams[i] = tierBeam(this.ladder[i], this.tier);
@@ -474,7 +480,10 @@ public final class PotionTieredSession {
         }
         int beam = tierBeam(this.ladder[this.rung], this.tier);
         long wanted = (long)(this.budgetMs * this.rungShares[this.rung] * this.shares[this.tier]);
-        long b = Math.max(300L, Math.min(wanted, left));
+        // B228: same rule as startTier -- a cell of an unlimited job stays unlimited.
+        long b = sts1solver.ui.DeepBudget.unlimited(this.budgetMs)
+                ? sts1solver.ui.DeepBudget.UNLIMITED
+                : Math.max(300L, Math.min(wanted, left));
         int cellNodes = 0;
         if (this.maxNodes > 0) {
             cellNodes = Math.max(200,
