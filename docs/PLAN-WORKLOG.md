@@ -3407,3 +3407,9 @@ user m00005「查看最新日志，分析内存占用过大的原因」→ m0043
 - 改动：新 `mirror/PotionFlashQuiet.java`（obtainPotion.flashRed 调用点 gate）；新 `mirror/UndoSandboxQuiet.java`（UndoButtonController.addState gate）；`util/ConsoleMute.push/pop` 包住 Solver/PortfolioSession/QuickSession/PotionTieredSession 的 advance；`Solver.ExpandRun` 按候选组合分片，`microStep` 每次只做一个组合事务。
 - 构建/安装：BUILD OK 1,379,259 B / 582 entries / 153 sources；INSTALL OK sha256 `84A5C17D5B48C890F2DB45F5CB4B6000384490DA3D44FE9FD124F6CA09512F8B`，版本 1.0.26（未发版）。
 - 门禁：S62、S175、S244 → 15 PASS / 0 FAIL（sliced=true blocking=true）；单跑 S49 的 2 条 appender.getFilter 反射断言 FAIL，ConsoleMute 实现未改，已如实记在 B232–B235 段。未实机验收。细节见 `PLAN-BUGS.md` B232–B235。
+
+## 2026-12-25 发布 1.0.26（GitHub + 创意工坊）
+- GitHub：`master` 提交 `4e36e45`（B231–B235 同版：X 费能量口径、药水红闪/UndoButtonMod 隔离、全求解会话控制台静音、组合枚举分片），`tools\push-github.ps1` 输出 `PUSH OK`（8176964..4e36e45）。
+- 创意工坊：条目 `3839053516`，上传退出码 0，日志 `D:\mods-workshop\upload-1.0.26.log` 含 `UploadingContent` 与 `Successfully updated workshop item!`；`content\sts1-engine-solver.jar` = 1,379,259 B，sha256 `84A5C17D5B48C890F2DB45F5CB4B6000384490DA3D44FE9FD124F6CA09512F8B`（与已安装/构建产物一致）。
+- `config.json`（GBK/936，无 BOM，6,142 B，sha256 `D3D42E38DD06DF9822210CE9043C608CCBBBCD49483B7D50816729BCC1642F04`，备份 `config.json.bak-20261225`）：`visibility=public`，description 当前版本行 1.0.25→1.0.26，`changeNote` 覆盖 X 费、药水红闪、UndoButtonMod、静音与分片。
+- `docs/WORKSHOP-DESCRIPTION.md` 补 1.0.26 的红闪/UndoButtonMod/静音/分片说明。未实机验收（门禁结果见上）。
