@@ -3394,3 +3394,16 @@ user m00005「查看最新日志，分析内存占用过大的原因」→ m0043
 
 - 发布：GitHub `2e2c13b`（10 文件，+523/−66，`PUSH OK`，`ls-remote master` 一致）；工坊 3839053516 已更新（`content\sts1-engine-solver.jar` 1,372,347 B、sha256 `581296EF…F918D8`；`config.json` GBK/936 6,104 B，备份 `config.json.bak-20261130-2240`，`changeNote` 与描述版本行均改 1.0.25），上传日志 `D:\mods-workshop\upload-1.0.25.log` 末尾 `Successfully updated workshop item!`。
 - 本机 `mods` 已替换：`tools\install.ps1 -SkipBuild` → INSTALL OK（游戏当时未运行）。
+## 2026-12-03 修复 B231（X 费卡能量口径：额度 → 当前能量）待装 1.0.26
+
+- 提问（user m00001）：计划最后一步＝唐叫+ 之后就没有了，实机战斗没结束。定位：计划是真判赢（沙盒 `complete=true`），不是提前截断。
+- 根因：`Driver.energyFor` 与 `Solver.energyNow` 读 `player.energy.energy`＝本回合额度（`EnergyManager.prep` 写入、`use()` 从不减），而实机卡牌读 `EnergyPanel.totalCount`＝当前能量；Happy Flower 中途 +1 ⇒ bar 5 / 额度 4，沙盒计划 X=4。
+- 改动：`drive/Driver.java` `energyFor` 的 `cost == -1` 分支、`search/Solver.java` `energyNow()` 改读 `EnergyPanel.totalCount`（含长注释与 B228 勘误说明）。
+- 构建/安装：BUILD OK 1,372,278 B / 576 entries / 151 源文件；INSTALL OK sha256 `B9E14508…0E01D4`；版本 1.0.26（jar 内 ModTheSpire.json 已核）。安装失败两次是沙箱权限（写 D:\Steam 被拒），非游戏占用。
+- 未修（如实记录）：同一步内唐叫被结算 3 次的痕迹（NoseNibPower 4→5→6→1）仍存在，属独立问题，待该修实测后再定。
+- 未跑门禁（user m00732 自测口径）。细节见 `PLAN-BUGS.md` B231。
+
+## 2026-12-24 修复 B232–B235（药水溢出红闪、UndoButtonMod 通知、求解日志静音、组合枚举分片）
+- 改动：新 `mirror/PotionFlashQuiet.java`（obtainPotion.flashRed 调用点 gate）；新 `mirror/UndoSandboxQuiet.java`（UndoButtonController.addState gate）；`util/ConsoleMute.push/pop` 包住 Solver/PortfolioSession/QuickSession/PotionTieredSession 的 advance；`Solver.ExpandRun` 按候选组合分片，`microStep` 每次只做一个组合事务。
+- 构建/安装：BUILD OK 1,379,259 B / 582 entries / 153 sources；INSTALL OK sha256 `84A5C17D5B48C890F2DB45F5CB4B6000384490DA3D44FE9FD124F6CA09512F8B`，版本 1.0.26（未发版）。
+- 门禁：S62、S175、S244 → 15 PASS / 0 FAIL（sliced=true blocking=true）；单跑 S49 的 2 条 appender.getFilter 反射断言 FAIL，ConsoleMute 实现未改，已如实记在 B232–B235 段。未实机验收。细节见 `PLAN-BUGS.md` B232–B235。

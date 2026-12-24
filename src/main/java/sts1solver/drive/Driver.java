@@ -4171,9 +4171,33 @@ public final class Driver {
         return sb.toString();
     }
 
+    /**
+     * The X an X-cost card is played with, or 0 for a card that has no X.
+     *
+     * <p>B228 (user m0xxxx): read {@link EnergyPanel#totalCount} -- the CURRENT energy, the number
+     * the game itself gates card costs on ({@code AbstractCard.hasEnoughEnergy}) and the number a mod
+     * reads when the card resolves (CaiNongMod's {@code TangCryAction}: {@code total =
+     * EnergyPanel.totalCount}, then {@code player.energy.use(EnergyPanel.totalCount)}).
+     *
+     * <p>This used to read {@code player.energy.energy}, which is the turn's ALLOWANCE, not the
+     * energy in the bar. {@code EnergyManager.prep()} copies {@code energyMaster} into it once per
+     * turn and nothing ever subtracts a card's cost from it -- {@code EnergyManager.use(int)} goes
+     * straight to {@code EnergyPanel.useEnergy(int)}, which only moves the static counter. So the
+     * allowance is a constant 4 (or 5, or 3) for the whole turn:
+     *
+     * <ul>
+     *   <li>a relic that adds energy mid-turn (Happy Flower, Sundial, ...) raises the bar and not
+     *       the allowance, so the sandbox planned X=4 while the live bar held 5;</li>
+     *   <li>after the turn's energy was spent the bar is 0 and the allowance still says 4, so the
+     *       sandbox would pay 4 hits for a card the live fight could only play with X=0.</li>
+     * </ul>
+     *
+     * <p>Both directions make the plan and the live fight disagree on an X card's payload, which is
+     * how a plan that killed the room on paper left monsters standing in the fight.
+     */
     public static int energyFor(AbstractCard c, AbstractPlayer p) {
         if (c.cost == -1) {
-            return Math.max(0, p.energy == null ? 0 : p.energy.energy);
+            return p == null ? 0 : Math.max(0, EnergyPanel.totalCount);
         }
         return 0;
     }

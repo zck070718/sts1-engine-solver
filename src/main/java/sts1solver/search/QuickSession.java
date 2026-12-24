@@ -580,60 +580,67 @@ public final class QuickSession {
      * Advance the job by at most {@code sliceMs}. Returns true when the whole job is finished.
      */
     public boolean advance(long sliceMs) {
-        if (this.finished) {
-            return true;
-        }
-        if (this.paused) {
-            return false;
-        }
-        if (!this.narrowDeep) {
-            if (this.portfolio == null) {
-                this.portfolio = new Solver.PortfolioSession(this.root, this.budgetMs, 0);
+        // B170 follow-up: a sliced advance is one continuous sandbox window; World install/uninstall
+        // nested pushes stay balanced via ConsoleMute depth. The solver.log file is not filtered.
+        sts1solver.util.ConsoleMute.push();
+        try {
+            if (this.finished) {
+                return true;
+            }
+            if (this.paused) {
+                return false;
+            }
+            if (!this.narrowDeep) {
+                if (this.portfolio == null) {
+                    this.portfolio = new Solver.PortfolioSession(this.root, this.budgetMs, 0);
+                }
+                if (this.stopRequested) {
+                    this.portfolio.requestStop();
+                }
+                if (!this.portfolio.advance(sliceMs)) {
+                    if (this.portfolio.paused()) {
+                        // m00448: a pause still hands out the best COMPLETE line (the old stop behaviour),
+                        // it just is not the end of the job.
+                        this.best = this.portfolio.result();
+                        this.stampTotals();
+                        this.paused = true;
+                        this.pausedAt = System.currentTimeMillis();
+                    }
+                    return false;
+                }
+                this.best = this.portfolio.result();
+                this.finished = true;
+                return true;
+            }
+            if (this.session == null) {
+                // B177: one session for the whole ladder. P7 (user m00001): that ladder now repeats once
+                // per potion tier, inside PotionTieredSession; the narrow rung keeps its unlimited node
+                // count, and each tier still widens in place (Session.widenToNextRung).
+                int[] widen = this.widenBeams();
+                int[] ladder = new int[widen.length + 1];
+                ladder[0] = NARROW_BEAM;
+                System.arraycopy(widen, 0, ladder, 1, widen.length);
+                this.session = new PotionTieredSession(this.root, ladder, Limits.layers(), this.remaining(), 0);
             }
             if (this.stopRequested) {
-                this.portfolio.requestStop();
+                this.session.requestStop();
             }
-            if (!this.portfolio.advance(sliceMs)) {
-                if (this.portfolio.paused()) {
-                    // m00448: a pause still hands out the best COMPLETE line (the old stop behaviour),
-                    // it just is not the end of the job.
-                    this.best = this.portfolio.result();
+            if (!this.session.advance(sliceMs)) {
+                if (this.session.paused()) {
+                    this.best = this.session.result();
                     this.stampTotals();
                     this.paused = true;
                     this.pausedAt = System.currentTimeMillis();
                 }
                 return false;
             }
-            this.best = this.portfolio.result();
+            this.best = this.session.result();
+            this.stampTotals();
             this.finished = true;
             return true;
+        } finally {
+            sts1solver.util.ConsoleMute.pop();
         }
-        if (this.session == null) {
-            // B177: one session for the whole ladder. P7 (user m00001): that ladder now repeats once
-            // per potion tier, inside PotionTieredSession; the narrow rung keeps its unlimited node
-            // count, and each tier still widens in place (Session.widenToNextRung).
-            int[] widen = this.widenBeams();
-            int[] ladder = new int[widen.length + 1];
-            ladder[0] = NARROW_BEAM;
-            System.arraycopy(widen, 0, ladder, 1, widen.length);
-            this.session = new PotionTieredSession(this.root, ladder, Limits.layers(), this.remaining(), 0);
-        }
-        if (this.stopRequested) {
-            this.session.requestStop();
-        }
-        if (!this.session.advance(sliceMs)) {
-            if (this.session.paused()) {
-                this.best = this.session.result();
-                this.stampTotals();
-                this.paused = true;
-                this.pausedAt = System.currentTimeMillis();
-            }
-            return false;
-        }
-        this.best = this.session.result();
-        this.stampTotals();
-        this.finished = true;
-        return true;
     }
 
     /**

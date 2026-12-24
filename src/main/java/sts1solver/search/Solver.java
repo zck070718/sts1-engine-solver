@@ -1040,154 +1040,183 @@ public final class Solver {
      * test doubles do the latter, because a mod action cannot be named by the core gates).
      */
     private static List<Choice> expandCore(World world, Action action, int n, boolean applyNow) {
-        ArrayList<Choice> out = new ArrayList<Choice>();
-        java.util.List<java.util.List<String>> ids = new java.util.ArrayList<java.util.List<String>>();
-        java.util.List<java.util.List<String>> displays = new java.util.ArrayList<java.util.List<String>>();
-        java.util.List<java.util.List<String>> uuids = new java.util.ArrayList<java.util.List<String>>();
-        java.util.List<java.util.List<String>> prints = new java.util.ArrayList<java.util.List<String>>();
-        java.util.List<String> kinds = new java.util.ArrayList<String>();
-        // B203 (user m01393): what each screen OFFERED, one entry per screen, laid out exactly like the
-        // plan's answer chain so the live walk can compare entry by entry.
-        java.util.List<String> offeredPrints = new java.util.ArrayList<String>();
-        // B184: the six profile counters were declared and read but never written, so the slice
-        // profile line could only ever print zeros. Charge the real spans here -- one node is exactly
-        // fork + install + apply + readBack + digest + uninstall, which is also the split the slow
-        // step line prints.
-        long forkStart = System.nanoTime();
-        World probeWorld = world.fork();
-        Solver.profile.fork += System.nanoTime() - forkStart;
-        Choice probe = new Choice();
-        probe.child = probeWorld;
-        boolean installed = false;
-        boolean complete = false;
-        try {
-            long installStart = System.nanoTime();
-            probeWorld.install();
-            Solver.profile.install += System.nanoTime() - installStart;
-            installed = true;
-            // B122 (user m02740): the panel draws one row per turn and has to draw the turns the
-            // fight skips by itself (TrancePower ends the turn at its start). Both ends of the
-            // action are read here, inside the sandbox, where GameActionManager.turn is the
-            // sandbox's own turn.
-            if (applyNow && action != null) {
-                action.turnBefore = GameActionManager.turn;
-                action.turnAfter = action.turnBefore;
+        // B170 follow-up: a single expansion is no longer one indivisible slice. Probe first, then
+        // each answer combination is its own transaction in ExpandRun.step(). The blocking callers
+        // keep the old behaviour by simply draining the run; Session.advance pauses between steps.
+        ExpandRun run = new ExpandRun(world, action, n, applyNow);
+        while (!run.step()) {
+            // drain for the blocking path and the probe test hooks
+        }
+        return run.out;
+    }
+
+    /**
+     * B170 follow-up: the resumable expansion walk. The probe and every answer combination are
+     * separate steps; a step always finishes its World install/uninstall before it returns, so a
+     * slice may end between steps without leaving a fork installed. The generated order, count
+     * and contents of choices are the same as the old single-loop expandCore.
+     */
+    private static final class ExpandRun {
+        final World world;
+        final Action action;
+        final int n;
+        final boolean applyNow;
+        final ArrayList<Choice> out = new ArrayList<Choice>();
+        final java.util.List<java.util.List<String>> ids = new java.util.ArrayList<java.util.List<String>>();
+        final java.util.List<java.util.List<String>> displays = new java.util.ArrayList<java.util.List<String>>();
+        final java.util.List<java.util.List<String>> uuids = new java.util.ArrayList<java.util.List<String>>();
+        final java.util.List<java.util.List<String>> prints = new java.util.ArrayList<java.util.List<String>>();
+        final java.util.List<String> kinds = new java.util.ArrayList<String>();
+        // B203 (user m01393): what each screen OFFERED, one entry per screen, laid out exactly like
+        // the plan's answer chain so the live walk can compare entry by entry.
+        final java.util.List<String> offeredPrints = new java.util.ArrayList<String>();
+        private java.util.List<int[]> combos;
+        private int nextCombo;
+        private int limit;
+        private boolean probeDone;
+        private boolean done;
+
+        ExpandRun(World world, Action action, int n, boolean applyNow) {
+            this.world = world;
+            this.action = action;
+            this.n = n;
+            this.applyNow = applyNow;
+        }
+
+        /** @return true when the probe and every allowed combination have been handled. */
+        boolean step() {
+            if (this.done) {
+                return true;
             }
-            // B124 (user m03444): what the fight plays by itself while this action runs. TangPower
-            // plays up to its stack count of hand cards on its own; recording the delta of
-            // cardsPlayedThisTurn is how the plan learns about them without knowing about Tang.
-            // B165 (user m17933): whether this action drew through the normalized open-screen random
-            // (a Discovery/power-potion screen generates once instead of once per frame). Sampled
-            // around the apply so the panel can mark exactly the steps whose random stream differs
-            // from the untouched game's.
-            long rngBefore = sts1solver.mirror.DiscoveryRandom.count();
-            java.util.List<String> playedBefore = Solver.cardsPlayedNames();
-            if (applyNow && action != null) {
-                long applyStart = System.nanoTime();
-                Legal.apply(action);
-                Solver.profile.apply += System.nanoTime() - applyStart;
+            if (!this.probeDone) {
+                this.probeDone = true;
+                this.probe();
+                return this.done;
             }
-            complete = expandScreens(ids, displays, uuids, prints, kinds, offeredPrints, n);
-            if (applyNow && action != null) {
-                action.turnAfter = Solver.turnAfterOf(action.turnBefore);
-                if (sts1solver.mirror.DiscoveryRandom.count() != rngBefore) {
-                    action.rngNormalized = true;
+            this.combination();
+            return this.done;
+        }
+
+        private void probe() {
+            // B184: fork/install/apply/readBack/digest/uninstall are charged to the profile, the same
+            // split the slow step line prints.
+            long forkStart = System.nanoTime();
+            World probeWorld = this.world.fork();
+            Solver.profile.fork += System.nanoTime() - forkStart;
+            Choice probe = new Choice();
+            probe.child = probeWorld;
+            boolean installed = false;
+            boolean complete = false;
+            try {
+                long installStart = System.nanoTime();
+                probeWorld.install();
+                Solver.profile.install += System.nanoTime() - installStart;
+                installed = true;
+                // B122 (user m02740): both ends of the action are read inside the sandbox.
+                if (this.applyNow && this.action != null) {
+                    this.action.turnBefore = GameActionManager.turn;
+                    this.action.turnAfter = this.action.turnBefore;
+                }
+                // B124/B165: auto-plays and normalized random are facts about THIS sandbox action.
+                long rngBefore = sts1solver.mirror.DiscoveryRandom.count();
+                java.util.List<String> playedBefore = Solver.cardsPlayedNames();
+                if (this.applyNow && this.action != null) {
+                    long applyStart = System.nanoTime();
+                    Legal.apply(this.action);
+                    Solver.profile.apply += System.nanoTime() - applyStart;
+                }
+                complete = expandScreens(this.ids, this.displays, this.uuids, this.prints,
+                        this.kinds, this.offeredPrints, this.n);
+                if (this.applyNow && this.action != null) {
+                    this.action.turnAfter = Solver.turnAfterOf(this.action.turnBefore);
+                    if (sts1solver.mirror.DiscoveryRandom.count() != rngBefore) {
+                        this.action.rngNormalized = true;
+                    }
+                }
+                Solver.recordAutoPlaysInto(probe.autoPlays,
+                        this.action != null && this.action.isCard(),
+                        this.action != null ? this.action.cardName : "",
+                        playedBefore, Solver.cardsPlayedNames());
+                // B205/B212: one slot per screen actually found; the option cap is n, not a screen count.
+                int[] firstPick = new int[this.ids.size()];
+                probe.choice = Solver.joinSegments(this.ids, firstPick);
+                probe.choiceDisplay = Solver.joinSegments(this.displays, firstPick);
+                probe.choiceUuids = Solver.joinSegments(this.uuids, firstPick);
+                probe.choicePrints = Solver.joinSegments(this.prints, firstPick);
+                probe.screenKinds = Solver.joinStrings(this.kinds);
+                // B208: one entry per screen, never folded -- the plan answers every screen.
+                probe.screenOffered = Solver.joinScreens(this.offeredPrints);
+                probeWorld.trimPresentation();
+                long readBackStart = System.nanoTime();
+                probeWorld.readBack();
+                Solver.readChoice(probe);
+                Solver.profile.readBack += System.nanoTime() - readBackStart;
+                // B129: the escape belongs to THIS action, not to the session's best node.
+                if (this.action != null) {
+                    this.action.escaped = probe.escaped;
+                }
+                this.out.add(probe);
+            } catch (Throwable t) {
+                Solver.noteExpandFailure(t);
+                World.forceRestore();
+                this.done = true;
+                return;
+            } finally {
+                if (installed) {
+                    try {
+                        long uninstallStart = System.nanoTime();
+                        probeWorld.uninstall();
+                        Solver.profile.uninstall += System.nanoTime() - uninstallStart;
+                    } catch (Throwable ignored) {
+                        // the force-restore path already put the live world back
+                    }
                 }
             }
-            Solver.recordAutoPlaysInto(probe.autoPlays,
-                    action != null && action.isCard(),
-                    action != null ? action.cardName : "",
-                    playedBefore, Solver.cardsPlayedNames());
-            // B205 (user m01995): the plan carries plain ids. The "which copy" detail lives in
-            // Action.screenOffered (the states each screen offered), never in the answer string --
-            // the answer string is what the panel prints.
-            // B212 (user m03920): one slot per screen the walk actually found. `n` is the
-            // per-screen OPTION cap the caller asked for (2 from both call sites), not a screen
-            // count: a step that opened three or more pickers used to index past this array and
-            // throw ArrayIndexOutOfBoundsException here, which dropped the whole action (and its
-            // branches) out of the search -- the panel then printed 引擎异常 and lost the win line.
-            int[] firstPick = new int[ids.size()];
-            probe.choice = Solver.joinSegments(ids, firstPick);
-            probe.choiceDisplay = Solver.joinSegments(displays, firstPick);
-            probe.choiceUuids = Solver.joinSegments(uuids, firstPick);
-            probe.choicePrints = Solver.joinSegments(prints, firstPick);
-            probe.screenKinds = Solver.joinStrings(kinds);
-            // B208 (user m02882): ONE entry per screen the sandbox opened -- exactly the screens the
-            // engine answered here, the same count the live fight opens. B207 folded the entries of a
-            // screen that offered only one card, which is what put the sandbox's plan one answer
-            // short of its own screens: a replay walked the remaining screens looking for a "sel"
-            // step that was never there and died in Legal with "not-settled: a screen is open".
-            probe.screenOffered = Solver.joinScreens(offeredPrints);
-            probeWorld.trimPresentation();
-            long readBackStart = System.nanoTime();
-            probeWorld.readBack();
-            Solver.readChoice(probe);
-            Solver.profile.readBack += System.nanoTime() - readBackStart;
-            // B129 (user m05700): the escape is a fact about THIS action, not about the session's
-            // best node: the plan that gets printed may be rebuilt from another stored line.
-            if (action != null) {
-                action.escaped = probe.escaped;
+            if (this.ids.size() == 0) {
+                this.done = true;
+                return;
             }
-            out.add(probe);
-        } catch (Throwable t) {
-            Solver.noteExpandFailure(t);
-            World.forceRestore();
-            return out;
-        } finally {
-            if (installed) {
-                try {
-                    long uninstallStart = System.nanoTime();
-                    probeWorld.uninstall();
-                    Solver.profile.uninstall += System.nanoTime() - uninstallStart;
-                } catch (Throwable ignored) {
-                    // the force-restore path already put the live world back
-                }
+            if (!complete) {
+                Log.warnEvery("step-incomplete", 5000L, "step "
+                        + (this.action == null ? "(already queued)" : this.action.label)
+                        + " could not be walked to the end of its screen chain; the action has no branch");
+                this.out.clear();
+                this.done = true;
+                return;
+            }
+            // P2-57: combinations are generated ONCE for this run; the next combos are handled one
+            // per step. The all-first combination was already probed above.
+            this.combos = Solver.combinations(this.ids);
+            this.limit = Math.max(1, Limits.combos());
+            if (this.nextCombo >= this.combos.size() || this.out.size() >= this.limit) {
+                this.done = true;
             }
         }
-        int screens = ids.size();
-        if (screens == 0) {
-            return out;
-        }
-        if (!complete) {
-            // B212 (user m03920): say WHICH step could not be walked. Without the label the log
-            // only had "a step opened more than 16 selection screen(s)" and no way to name the card
-            // or the screen that kept reopening.
-            Log.warnEvery("step-incomplete", 5000L, "step "
-                    + (action == null ? "(already queued)" : action.label)
-                    + " could not be walked to the end of its screen chain; the action has no branch");
-            // B140 (user m09491): the walk stopped with a picker still waiting, so the digest this
-            // probe read back is a HALF-DONE step, not the step's outcome. Storing it is how the
-            // sandbox ended up "not having swapped the cards" in a fight that did swap them. A step
-            // whose answers do not finish its chain has no branch at all.
-            out.clear();
-            return out;
-        }
-        // P2-57 (user m24721): every combination of answers across the screens this one action opens,
-        // ordered so the most promising one is tried first, capped by the settings tier. Options are
-        // already value-ordered per screen, so the rank sum is the priority (0 = the heuristics' first
-        // pick on every screen). The all-first combination is the probe above.
-        java.util.List<int[]> combos = Solver.combinations(ids);
-        int limit = Math.max(1, Limits.combos());
-        for (int i = 0; i < combos.size() && out.size() < limit; i++) {
-            int[] pick = combos.get(i);
-            World w = world.fork();
+
+        private void combination() {
+            if (this.combos == null || this.nextCombo >= this.combos.size()
+                    || this.out.size() >= this.limit) {
+                this.done = true;
+                return;
+            }
+            int i = this.nextCombo++;
+            int[] pick = this.combos.get(i);
+            int screens = this.ids.size();
+            World w = this.world.fork();
             Choice choice = new Choice();
             choice.child = w;
             boolean ok = false;
             try {
                 w.install();
                 ok = true;
-                // B135 (user m07728): record what THIS branch's answer made the fight play, not the
-                // probe's all-first run (which is what withChoice used to copy onto every branch).
+                // B135: record what THIS branch's answer made the fight play, not the probe's auto-plays.
                 java.util.List<String> branchPlayedBefore = Solver.cardsPlayedNames();
-                if (applyNow && action != null) {
-                    Legal.apply(action);
+                if (this.applyNow && this.action != null) {
+                    Legal.apply(this.action);
                 }
                 boolean answered = true;
                 java.util.List<String> branchKinds = new java.util.ArrayList<String>();
-                // B207: the states each screen offered, walked in the same order as the answers. It is
-                // usually the probe's own list, but a branch whose chain came out shorter walks fewer
-                // screens, so the list is measured rather than inherited.
+                // B207: walk offered states in answer order; a shorter branch measures fewer screens.
                 java.util.List<String> branchOffered = new java.util.ArrayList<String>();
                 for (int s = 0; s < screens && answered; s++) {
                     if (!Driver.pumpUntilSelection(24)) {
@@ -1197,47 +1226,41 @@ public final class Solver {
                     Driver.SelectionKind kind = Driver.selectionKind();
                     branchOffered.add(Solver.stateRun(Driver.selectionCandidates()));
                     answered = Driver.resolveSelectionByNames(
-                            ids.get(s).get(pick[s]), displays.get(s).get(pick[s]),
-                            uuids.get(s).get(pick[s]), prints.get(s).get(pick[s]));
+                            this.ids.get(s).get(pick[s]), this.displays.get(s).get(pick[s]),
+                            this.uuids.get(s).get(pick[s]), this.prints.get(s).get(pick[s]));
                     if (answered) {
                         branchKinds.add(kind == null ? "" : kind.name());
                     }
                     if (answered && Driver.lastAnswerUnfinished()) {
-                        // B153: same rule as above, per branch.
+                        // B153: same unfinished-screen rule as the probe, per branch.
                         answered = false;
                     }
                 }
-                // B140 (user m09491): a branch is only a step outcome when its last answer finished
-                // the chain. If the fight opened one more picker than the walk recorded, this branch
-                // has no answer for it, and the state would be read mid-chain (the swap never
-                // performed, the piles as before) -- the exact silent divergence the user reported.
+                // B140: a branch is only a step outcome when its last answer finished the chain.
                 if (answered && Driver.settleForReplay(12) != Driver.SelectionKind.NONE) {
                     answered = false;
                 }
                 if (!answered) {
                     Log.warnEvery("screens-branch", 5000L, "a branch left the screen chain unfinished"
-                            + " (answer " + Solver.joinSegments(ids, pick) + "); it is not a step"
+                            + " (answer " + Solver.joinSegments(this.ids, pick) + "); it is not a step"
                             + " outcome, so it is not stored");
                 } else {
                     Solver.recordAutoPlaysInto(choice.autoPlays,
-                            action != null && action.isCard(),
-                            action != null ? action.cardName : "",
+                            this.action != null && this.action.isCard(),
+                            this.action != null ? this.action.cardName : "",
                             branchPlayedBefore, Solver.cardsPlayedNames());
                     w.trimPresentation();
                     w.readBack();
                     Solver.readChoice(choice);
-                    // B208 (user m02882): one entry per screen THIS branch answered, never folded --
-                    // the plan has to answer every screen the fight can open, or the replay after it
-                    // meets a screen with no answer and the search loses the line.
-                    choice.choice = Solver.joinSegments(ids, pick);
-                    choice.choiceDisplay = Solver.joinSegments(displays, pick);
-                    choice.choiceUuids = Solver.joinSegments(uuids, pick);
-                    choice.choicePrints = Solver.joinSegments(prints, pick);
+                    // B208: one answer per screen THIS branch answered, never folded.
+                    choice.choice = Solver.joinSegments(this.ids, pick);
+                    choice.choiceDisplay = Solver.joinSegments(this.displays, pick);
+                    choice.choiceUuids = Solver.joinSegments(this.uuids, pick);
+                    choice.choicePrints = Solver.joinSegments(this.prints, pick);
                     choice.screenKinds = Solver.joinStrings(branchKinds);
-                    // B203: the states the screens offered are the same for every branch -- they were
-                    // read before any answer -- so each branch carries the probe's list.
-                    choice.screenOffered = Solver.joinScreens(offeredPrints);
-                    out.add(choice);
+                    // B203: the screens offered the same list before any answer was given.
+                    choice.screenOffered = Solver.joinScreens(this.offeredPrints);
+                    this.out.add(choice);
                 }
             } catch (Throwable t) {
                 Solver.noteExpandFailure(t);
@@ -1251,8 +1274,10 @@ public final class Solver {
                     }
                 }
             }
+            if (this.nextCombo >= this.combos.size() || this.out.size() >= this.limit) {
+                this.done = true;
+            }
         }
-        return out;
     }
 
     /**
@@ -2900,9 +2925,19 @@ public final class Solver {
         return n + n2 * 4 + n3 * 40 + n4 * 150;
     }
 
+    /**
+     * The CURRENT energy, from the same source the game and X-cost cards use.
+     *
+     * <p>B228: this used to read {@code player.energy.energy}, i.e. the turn's ALLOWANCE. Nothing
+     * subtracts a card's cost from that field ({@code EnergyManager.use} only calls
+     * {@code EnergyPanel.useEnergy}), so it stays at the turn's maximum while the bar empties: two
+     * boards holding 0 and 4 energy were priced and deduped as the same node, and the plan's X value
+     * came from the allowance rather than the bar. {@code EnergyPanel.totalCount} is the number
+     * {@code AbstractCard.hasEnoughEnergy} and every X-cost card read.
+     */
     private static int energyNow() {
         try {
-            return AbstractDungeon.player == null ? 0 : AbstractDungeon.player.energy.energy;
+            return AbstractDungeon.player == null ? 0 : Math.max(0, EnergyPanel.totalCount);
         }
         catch (Throwable throwable) {
             return 0;
@@ -4597,6 +4632,11 @@ public final class Solver {
         private int nodeIndex;
         private int actionIndex;
         private List<Action> currentActs;
+        // B170 follow-up: the expansion currently in flight. It survives pause/resume so a turn
+        // ends after one whole answer-combination transaction, never in the middle of one.
+        private Solver.ExpandRun expandRun;
+        private Node expandNode;
+        private Action expandAction;
         private int layer;
         private int nodes;
         private int expansions;
@@ -5035,38 +5075,46 @@ public final class Solver {
                 // search, or came back as a cache hit of the stop snapshot).
                 return false;
             }
-            long sliceStart = System.nanoTime();
-            long l2 = System.currentTimeMillis() + Math.max(4L, l);
-            Driver.begin();
+            // B170 follow-up: the whole sliced advance -- including candidate scans, hooks and logging --
+            // is a sandbox window. ConsoleMute's depth keeps the inner World.install/uninstall pairs
+            // balanced; solver.log (file) is unaffected, only the Swing console appender is silenced.
+            sts1solver.util.ConsoleMute.push();
             try {
-                while (!this.done && System.currentTimeMillis() < l2) {
-                    this.microStep();
+                long sliceStart = System.nanoTime();
+                long l2 = System.currentTimeMillis() + Math.max(4L, l);
+                Driver.begin();
+                try {
+                    while (!this.done && System.currentTimeMillis() < l2) {
+                        this.microStep();
+                    }
                 }
-            }
-            finally {
-                Driver.end();
-            }
-            long sliceUs = (System.nanoTime() - sliceStart) / 1000L;
-            if (sliceUs >= Solver.SLOW_SLICE_US) {
-                // B170: the budget is checked between steps, so one expensive step IS the frame.
-                // This line names the frame the player felt even when that step was neither an
-                // expand (slow step) nor a candidate scan (slow candidates).
-                Log.warn("slow slice: " + (sliceUs / 1000L) + "ms layer=" + this.layer
-                        + " node=" + this.nodeIndex + "/" + this.frontier.size()
-                        + " budget=" + Math.max(4L, l) + "ms (B170)");
-            }
-            if (this.done) {
-                // B177 (user m23168): a rung ending is not a search ending. Widen in place and keep
-                // the frontier/layer this session already reached; only the last rung finishes.
-                if (!this.widenToNextRung()) {
-                    // m00448 (user m00448 #1): a stop or an exhausted budget is a PAUSE, not an ending.
-                    // The snapshot (the best complete line) is still built and handed out, exactly as
-                    // before -- but the tree stays alive so the next press continues from here.
-                    // Only a converged search (dry frontier, proven win, layer cap) is final.
-                    this.finish(this.converged());
+                finally {
+                    Driver.end();
                 }
+                long sliceUs = (System.nanoTime() - sliceStart) / 1000L;
+                if (sliceUs >= Solver.SLOW_SLICE_US) {
+                    // B170: the budget is checked between steps, so one expensive step IS the frame.
+                    // This line names the frame the player felt even when that step was neither an
+                    // expand (slow step) nor a candidate scan (slow candidates).
+                    Log.warn("slow slice: " + (sliceUs / 1000L) + "ms layer=" + this.layer
+                            + " node=" + this.nodeIndex + "/" + this.frontier.size()
+                            + " budget=" + Math.max(4L, l) + "ms (B170)");
+                }
+                if (this.done) {
+                    // B177 (user m23168): a rung ending is not a search ending. Widen in place and keep
+                    // the frontier/layer this session already reached; only the last rung finishes.
+                    if (!this.widenToNextRung()) {
+                        // m00448 (user m00448 #1): a stop or an exhausted budget is a PAUSE, not an ending.
+                        // The snapshot (the best complete line) is still built and handed out, exactly as
+                        // before -- but the tree stays alive so the next press continues from here.
+                        // Only a converged search (dry frontier, proven win, layer cap) is final.
+                        this.finish(this.converged());
+                    }
+                }
+                return this.finished;
+            } finally {
+                sts1solver.util.ConsoleMute.pop();
             }
-            return this.finished;
         }
 
         private void microStep() {
@@ -5096,6 +5144,12 @@ public final class Solver {
             if (this.provenOptimal && this.best != null && this.best.win) {
                 this.reason = "win";
                 this.done = true;
+                return;
+            }
+            // Finish the expansion transaction the previous slice started before doing anything else
+            // (the budget/stop checks above still win, and the pending run is kept for resume()).
+            if (this.expandRun != null) {
+                this.continueExpand();
                 return;
             }
             if (this.layer >= this.maxLayer) {
@@ -5239,7 +5293,10 @@ public final class Solver {
             }
             Action action = this.currentActs.get(this.actionIndex);
             ++this.actionIndex;
-            this.expandAndRecord(node, action);
+            this.expandRun = new Solver.ExpandRun(node.world, action, 2, true);
+            this.expandNode = node;
+            this.expandAction = action;
+            this.continueExpand();
         }
 
         /**
@@ -5254,9 +5311,16 @@ public final class Solver {
             return Math.max(0, this.maxPotionUses - used);
         }
 
-        private void expandAndRecord(Node node, Action action) {
-            // B170: one step is one indivisible unit of the sliced loop, so its wall time is the
-            // frame the player feels. The profile deltas split it without a second measurement.
+        /**
+         * B170 follow-up: a microStep now runs exactly one whole transaction of the resumable
+         * expansion: the probe, or one answer combination. Timings are per transaction and only
+         * feed the existing slow-step diagnosis; they never affect expansion order or results.
+         */
+        private void continueExpand() {
+            Solver.ExpandRun run = this.expandRun;
+            if (run == null) {
+                return;
+            }
             long stepStart = System.nanoTime();
             long fork0 = Solver.profile.fork;
             long install0 = Solver.profile.install;
@@ -5265,12 +5329,12 @@ public final class Solver {
             long digest0 = Solver.profile.digest;
             long uninstall0 = Solver.profile.uninstall;
             long loot0 = Solver.lootNanos;
-            List list = Solver.expand(node.world, action, 2);
+            boolean stepDone = run.step();
             long stepUs = (System.nanoTime() - stepStart) / 1000L;
             if (stepUs >= Solver.SLOW_STEP_US) {
                 long lootMs = (Solver.lootNanos - loot0) / 1000000L;
-                Solver.noteSlowStep(stepUs, this.layer, this.nodeIndex, this.frontier.size(), action,
-                        list.size(), stepUs / 1000L - lootMs, lootMs,
+                Solver.noteSlowStep(stepUs, this.layer, this.nodeIndex, this.frontier.size(), run.action,
+                        run.out.size(), stepUs / 1000L - lootMs, lootMs,
                         (Solver.profile.fork - fork0) / 1000000L,
                         (Solver.profile.install - install0) / 1000000L,
                         (Solver.profile.apply - apply0) / 1000000L,
@@ -5278,6 +5342,18 @@ public final class Solver {
                         (Solver.profile.digest - digest0) / 1000000L,
                         (Solver.profile.uninstall - uninstall0) / 1000000L);
             }
+            if (!stepDone) {
+                return;
+            }
+            Node node = this.expandNode;
+            Action action = this.expandAction;
+            this.expandRun = null;
+            this.expandNode = null;
+            this.expandAction = null;
+            this.expandAndRecord(node, action, run.out);
+        }
+
+        private void expandAndRecord(Node node, Action action, List list) {
             for (int i = 0; i < list.size(); ++i) {
                 Node node2;
                 Choice choice = (Choice)list.get(i);
@@ -6198,37 +6274,44 @@ public final class Solver {
          * each tier on its own share of the budget and node cap, and the answers are merged on net HP.
          */
         public boolean advance(long l) {
-            if (this.finished) {
-                return true;
-            }
-            if (this.current != null && this.current.paused()) {
-                // m00448: paused, not done -- resume() is the only way forward.
-                return false;
-            }
-            if (this.current == null) {
-                int[][] profiles = Solver.portfolioProfiles();
-                int[] ladder = new int[profiles.length];
-                for (int i = 0; i < profiles.length; i++) {
-                    ladder[i] = profiles[i][0];
+            // B170 follow-up: a sliced advance is one continuous sandbox window; World install/uninstall
+            // nested pushes stay balanced via ConsoleMute depth. The solver.log file is not filtered.
+            sts1solver.util.ConsoleMute.push();
+            try {
+                if (this.finished) {
+                    return true;
                 }
-                this.current = new PotionTieredSession(this.root, ladder, profiles[0][1],
-                        this.budgetMs, this.maxNodes);
-                Log.info("portfolio ladder (B179): beams=" + java.util.Arrays.toString(ladder)
-                        + " potionTiers=" + this.current.tiersForTest()
-                        + " potionSlots=" + this.current.slotsForTest()
-                        + " usablePotions=" + this.current.usablePotionsForTest()
-                        + " cellMode=" + this.current.cellMode()
-                        + " cells=" + this.current.cellsForTest()
-                        + " nodes=" + this.maxNodes);
+                if (this.current != null && this.current.paused()) {
+                    // m00448: paused, not done -- resume() is the only way forward.
+                    return false;
+                }
+                if (this.current == null) {
+                    int[][] profiles = Solver.portfolioProfiles();
+                    int[] ladder = new int[profiles.length];
+                    for (int i = 0; i < profiles.length; i++) {
+                        ladder[i] = profiles[i][0];
+                    }
+                    this.current = new PotionTieredSession(this.root, ladder, profiles[0][1],
+                            this.budgetMs, this.maxNodes);
+                    Log.info("portfolio ladder (B179): beams=" + java.util.Arrays.toString(ladder)
+                            + " potionTiers=" + this.current.tiersForTest()
+                            + " potionSlots=" + this.current.slotsForTest()
+                            + " usablePotions=" + this.current.usablePotionsForTest()
+                            + " cellMode=" + this.current.cellMode()
+                            + " cells=" + this.current.cellsForTest()
+                            + " nodes=" + this.maxNodes);
+                }
+                if (this.stopRequested) {
+                    this.current.requestStop();
+                }
+                if (!this.current.advance(l)) {
+                    return false;
+                }
+                this.finished = true;
+                return true;
+            } finally {
+                sts1solver.util.ConsoleMute.pop();
             }
-            if (this.stopRequested) {
-                this.current.requestStop();
-            }
-            if (!this.current.advance(l)) {
-                return false;
-            }
-            this.finished = true;
-            return true;
         }
     }
 }

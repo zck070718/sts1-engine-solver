@@ -868,51 +868,58 @@ public final class PotionTieredSession {
     }
 
     public boolean advance(long sliceMs) {
-        if (this.finished) {
-            return true;
-        }
-        if (this.paused) {
-            return false;
-        }
-        if (this.current == null) {
-            if (this.stopRequested) {
-                // m00448: pausing with no cell running (between cells) keeps the finished cells.
-                this.pause("stopped");
+        // B170 follow-up: a sliced advance is one continuous sandbox window; World install/uninstall
+        // nested pushes stay balanced via ConsoleMute depth. The solver.log file is not filtered.
+        sts1solver.util.ConsoleMute.push();
+        try {
+            if (this.finished) {
+                return true;
+            }
+            if (this.paused) {
                 return false;
             }
-            if (this.cellMode) {
-                if (!this.startCell()) {
-                    return this.finished;
-                }
-            } else {
-                long left = this.budgetMs - (System.currentTimeMillis() - this.startedAt);
-                if (this.tier > 0 && left <= 250L) {
-                    this.pause("time");
+            if (this.current == null) {
+                if (this.stopRequested) {
+                    // m00448: pausing with no cell running (between cells) keeps the finished cells.
+                    this.pause("stopped");
                     return false;
                 }
-                this.startTier();
+                if (this.cellMode) {
+                    if (!this.startCell()) {
+                        return this.finished;
+                    }
+                } else {
+                    long left = this.budgetMs - (System.currentTimeMillis() - this.startedAt);
+                    if (this.tier > 0 && left <= 250L) {
+                        this.pause("time");
+                        return false;
+                    }
+                    this.startTier();
+                }
             }
-        }
-        if (this.stopRequested) {
-            this.current.requestStop();
-        }
-        if (!this.current.advance(Math.max(4L, sliceMs))) {
-            // m00448: the running cell can be paused (stop / budget) -- the job pauses with it,
-            // keeping its frontier for the next 继续.
-            if (this.current != null && this.current.paused()) {
-                this.pause("cell");
+            if (this.stopRequested) {
+                this.current.requestStop();
             }
-            return false;
+            if (!this.current.advance(Math.max(4L, sliceMs))) {
+                // m00448: the running cell can be paused (stop / budget) -- the job pauses with it,
+                // keeping its frontier for the next 继续.
+                if (this.current != null && this.current.paused()) {
+                    this.pause("cell");
+                }
+                return false;
+            }
+            Solver.Result r = this.current.result();
+            this.nodesDone += this.current.nodes();
+            this.expansionsDone += this.current.expansions();
+            if (this.cellMode) {
+                this.cellDone(r);
+            } else {
+                this.tierDone(r);
+            }
+            return this.finished;
+        } finally {
+            sts1solver.util.ConsoleMute.pop();
         }
-        Solver.Result r = this.current.result();
-        this.nodesDone += this.current.nodes();
-        this.expansionsDone += this.current.expansions();
-        if (this.cellMode) {
-            this.cellDone(r);
-        } else {
-            this.tierDone(r);
-        }
-        return this.finished;
     }
 
     public boolean finished() {

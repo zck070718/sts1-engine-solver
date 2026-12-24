@@ -5894,3 +5894,42 @@ src/main/java/sts1solver/drive/Driver.java：
 - **风险**：①`buildResult` 从「只认 this.best」改为「认任意 Node」，`provenOptimal`/`netHpLoss`/`planVerified` 必须按该节点算，不能串到全局 best（已用 `node == this.best` 守卫）；②面板数值会变——第 2 档不再显示更省瓶的低档线，属预期修正；③「没有恰好 N 瓶」会如实显示为没有，而不是拿别的档顶替（用户 m01989 决策）；④proven 短路保留：档 0 零掉血证优时后档不跑，现在文案明确写「没单独算：第 N 档已经做到零掉血获胜」，不再含糊成「无结果」。
 - **对 mod 的影响**：面板「切换」在任意算过的档都有内容（含暂停档、算完但无精确线的档）；节点数/耗时略增（每节点一次比较）；自动出牌、缓存键、深搜不受影响。
 - **验证**：BUILD OK 1,372,347 B / 576 entries / 151 源文件；INSTALL OK，sha256 `581296EF3CB6E6B23D9045A4143D5B84584101DBE8EE91CCD99B535428F918D8`；版本 1.0.25。未跑 `tools/run.ps1`（user m00732 自测口径）。实机观察点：第 2 档状态行出现「恰好 1 瓶」字样或「算过 N 节点，没找到恰好 1 瓶的线」；暂停后切换任何算过的档都不再出现「无结果」。
+## B231 唐叫+（X 费卡）沙盒与实机能量取值不同：计划把 X 算成「本回合额度」，实机用「当前能量」（user m00231，2026-12-03，**已改码并构建，待装/待实机**）
+
+- **用户原话**：m00231「1.先修改主要嫌疑，把X牌沙盒用的和我们用的统一，做到沙盒和实机一致，我来测试」；提问 m00001「为什么计划给到唐叫以后就没了但实际战斗没结束」。
+- **现象**：`solver.log` 22:44 那一局计划共 9 步，第 9 步＝唐叫+；沙盒 `complete=true` 判三只怪全灭（expected `M1=0/42 M2=0/46 M3=0/42`、`e=0`、`NoseNibPower1`），实机同一步只掉 28 点（actual `M1=29→15→8`、`M2=40→14`、`NoseNibPower5`、`e=5`），随后 `step 9 came out differently than predicted` → `autopilot stopped: 第 9 步和计划不一样`。计划线「到此为止」只是因为它自认为赢了，而不是战斗真的结束。
+- **根因（能量口径，反编译确认）**：
+  1. `com.megacrit.cardcrawl.core.EnergyManager.prep()`：`energy = energyMaster; EnergyPanel.totalCount = 0;`（每回合开头把额度写进 `energy` 字段）。
+  2. `EnergyManager.use(int)` 全方法只有一行 `EnergyPanel.useEnergy(amount)` —— **打牌从不减 `energy` 字段**；`EnergyPanel.setEnergy/addEnergy/useEnergy/getCurrentEnergy` 与 `EnergyPanel.totalCount` 全部只读写那个静态计数，从不回写 `EnergyManager.energy`。
+  3. 所以 `player.energy.energy` 是「本回合额度」（＝`energyMaster`，整回合恒定），`EnergyPanel.totalCount` 才是「当前能量」。本局 Happy Flower 中途 +1：实机 bar=5、额度=4；而原代码读额度 ⇒ 沙盒计划 X=4、实机卡牌自己读 `EnergyPanel.totalCount`=5。
+  4. 反向同样错：能量花光后 bar=0、额度仍是 4 ⇒ 沙盒会以为还能用 X=4 打出去。
+  5. `CaiNongMod` 的 `TangCryAction.update()` 第一行就是 `int total = EnergyPanel.totalCount;`（`energyOnUse != -1` 时才改用它），末尾 `p.energy.use(EnergyPanel.totalCount)` ⇒ 实机读的正是 bar。
+  6. 改动点：`drive/Driver.java` `energyFor(AbstractCard, AbstractPlayer)`（`cost == -1` 分支）、`search/Solver.java` `energyNow()`（`choice.energy` 与节点去重都吃它）两处都从 `player.energy.energy` 改成 `EnergyPanel.totalCount`（`Math.max(0, …)`）。
+- **代价**：两处都是一次静态 int 读（原来是一次字段链读），无新增对象、无分配、无哈希变化；节点去重更准（0 能量与 4 能量的局面不再被认为是同一节点），可能让 `seen` 略增、搜索略慢，属「更真」。
+- **风险**：①X 值现在跟实机一致，凡此前「靠额度算出来」的 X 线（如 1 能量时打唐叫）会从「打 4 下」变成「打 1 下」，计划会变短/变差——这是修正，不是回归；②`EnergyPanel.totalCount` 是静态量，已由 `mirror/GeneratedStaticTable.java:405` 纳入快照/还原，沙盒内每个节点读到的是该节点自己的能量；③回滚＝两处改回 `player.energy.energy`（`Driver.energyFor` / `Solver.energyNow`），无其它依赖。
+- **对 mod 的影响**：面板：X 费卡的预估伤害/杀怪数与实机一致（计划不再在 X 上「虚高」）；自动出牌：第 9 步这类「计划判赢而实机没赢」的分叉应减少；搜索结果/缓存键：`choice.energy` 口径变化会让同局面的旧档数值变（缓存是纯内存 LRU，重装即清空）；其它 mod：不读写任何 mod 私有字段，只读原版 `EnergyPanel`。
+- **已知边界（本条未修，独立问题）**：①同一步内唐叫被**结算 3 次**的痕迹仍在（`NoseNibPower` 4→5→6→1 三次递增；3 次×4 击×7＝84 ≥ 三只怪所需 36/42/46 ⇒ 沙盒全灭）。只修能量口径后，单次结算得 28 点、`NoseNibPower` 应为 5，与实机一致；若实测仍出现「沙盒全灭」则说明重复结算存在，需另开一条（P2）。②`LiveSpec` 不搬 `energyMaster`：Synthetic 用真实构造函数+遗物重建，额度本就跟实机同源，故未加字段（worker 线格式不动）。
+- **验证**：BUILD OK（1,372,278 B / 576 entries / 151 源文件）；INSTALL OK，sha256 `B9E145081C92910B7EDDB40A675774E5F301574A35E3C8392168F0F61D0E01D4`，jar 内 `ModTheSpire.json` version=1.0.26。首两次安装被 `install.ps1` 的锁探测拒绝，真实原因不是游戏在运行，而是 DSH 文件沙箱当时只允许写工作区、`D:\Steam\...\mods` 的 `File.Open(ReadWrite)` 被拒绝（同一探针下 `OPEN-READ OK`/`CREATE FAIL`）；放开沙箱后一次装成。未跑门禁（user m00732 自测口径）。实机观察点：同一场三只 JawWorm、X 牌那一步的 `plays live`/`plays sandbox` 伤害相等，`step came out differently` 不再出现。
+
+## B232 沙盒的药水溢出动画写进实机：NOT ENOUGH POTION SLOTS 后 TopPanel 持续红罩（user m00001，2026-12-24，**已改码并安装，待实机**）
+- **现象**：求解窗口内用「炼制药水」类带出药水时，实机在 `NOT ENOUGH POTION SLOTS` 之后留下约 1 秒的红罩；日志 3 次溢出紧跟 `publish on card use: Venomology`（卡牌 Java 类 Alchemize，ID Venomology）。
+- **根因**：`ObtainPotionAction.update()` → `AbstractPlayer.obtainPotion` 无空槽时只记 `NOT ENOUGH POTION SLOTS` 并调用 `AbstractDungeon.topPanel.flashRed()` → `TopPanel.flashRedTimer = 1.0f`。`topPanel` 不在 `mirror/Statics.ROOTS`，也不是任何 clone root，ClonePolicy 的 panels 例外到不了它 ⇒ 沙盒事务改的是实机 TopPanel。沙盒 `pumpUntilSelection` 不调 `AbstractDungeon.update`，live TopPanel.update 不扣时，求解结束后还按实机时间画红罩。
+- **修法**：新增 `mirror/PotionFlashQuiet.java`，`@SpirePatch` `AbstractPlayer.obtainPotion(AbstractPotion)` 只在调用点把 `flashRed()` 换成 `if (!PotionFlashQuiet.quiet()) flashRed()`；quiet()＝`World.anyInstalled()`。期望命中 1 处（跨 classloader 用 SITES_PROPERTY 计数）。不改 topPanel 的克隆归属，也不屏蔽 `ObtainPotionAction` 或 `potionRng`。
+- **验证**：构建/安装通过；15 个切片/等价性断言（S62、S175、S244）通过；未实机跑带药水溢出的牌。
+
+## B233 沙盒药水通知触发 UndoButtonMod 全量存档，且 final ArrayDeque 的内容未还原（user m00001，2026-12-24，**已改码并安装，待实机**）
+- **现象**：日志 `static watch: the sandbox wrote mod static undobutton.UndoButtonMod#controller ... live-shared`；窗口内 225 次 `More than 50 states in queue, removing oldest state.`、17 次 `Added new state before playing card 炼制药水`。
+- **根因**：UndoButtonMod 是 `PrePotionUseSubscriber`；receivePrePotionUse → UndoButtonController.addState(new GameState.Action(POTION_USED,potion)) → futureGameStates.clear()、pastGameStates.addFirst(...)，每次构造全量 SaveState 快照。controller 是 ModTheSpire 注入的 static 字段；`mirror/StaticWatch.java` 的 restore 对 final 字段直接跳过，final ArrayDeque 内容没有被还原（内容型 bodyEquals 也看不见）。
+- **修法**：新增 `mirror/UndoSandboxQuiet.java`，`@SpirePatch(cls="undobutton.UndoButtonController", method="addState", paramtypes="undobutton.GameState$Action", requiredModId="undothespire", optional=true)`，`@SpirePrefixPatch` 在 `World.anyInstalled()` 时 `SpireReturn.Return(null)`，不执行 addState；不装该 mod 时补丁不强加载。
+- **验证**：构建/安装通过；未实机跑带 UndoButtonMod 的药水牌。
+
+## B234 求解日志在 World.install 窗口外仍写 MessageConsole，日志洪水把渲染线程锁在 Swing Document 上（user m00001 / m01004，2026-12-24，**已改码并安装，待实机**）
+- **现象**：20s 内游戏日志 2096 行；watchdog 4167ms 栈为 LWJGL Application → MessageConsole$ConsoleOutputStream.clearBuffer→handleAppend→flush → AbstractDocument.writeLock → Object.wait。
+- **根因**：`util/ConsoleMute` 只挂在 `World.install/uninstall`（World.java:266/481）；一次 advance 的微步之间、World 外、收尾日志仍走 ModTheSpire 的 Swing console。不是 undo 日志没清。
+- **修法**：在 Solver.Session.advance、PortfolioSession.advance、QuickSession.advance、PotionTieredSession.advance 的完整方法体外套 `ConsoleMute.push()` / `finally pop()`；depth 使内层 World.install 的 push/pop 保持嵌套，只静 console，solver.log 文件 appender 不变。
+- **验证**：S62/S175/S244 通过；未作实机长跑验证。单独跑 S49 有 2 条 console filter 反射断言失败（filter none -> none），该 gate 用 appender.getFilter() 读不到 ConsoleMute.addFilter 的过滤链；ConsoleMute 实现未改，此处只记录不混同为切片回归。
+
+## B235 一次微步枚举结束回合屏的所有选择组合，单步 400–550ms 不可抢占（user m01004，2026-12-24，**已改码并安装，待实机**）
+- **现象/根因**：22:42 layer=4 结束回合 5 个微步 apply 9–12ms，但 slow step 396/549/412/539/540ms。`Solver.expandCore` 在组合选牌屏的 combos 循环里一次做完全部 16–22 个 fork→install→apply→pump→resolve→settle→readBack→uninstall；不在既有 profile 内。药水红闪只是同窗口，量级解释不了 500ms。
+- **修法**：`Solver.java` 新增私有 `ExpandRun`：probe 事务后只调一次 combinations(ids)，limit=max(1,Limits.combos())；每微步只处理一个 `combos.get(i)`（游标 nextCombo），事务完整 uninstall/异常处理后才能停；成功仍按原规则 out.add，nextCombo>=combos.size() 或 out.size()>=limit 才 done。`Session` 新增 expandRun/expandNode/expandAction；microStep 在既有 stop/time/nodes/provenOptimal 检查之后先 continueExpand()，做一步就 return；暂停/resume 保留游标，不重算已做组合。expand()/test hook 仍用阻塞 expandCore 排空，行为和顺序不变。
+- **验证**：BUILD OK 1,379,259 B / 582 entries / 153 sources；INSTALL OK sha256 `84A5C17D5B48C890F2DB45F5CB4B6000384490DA3D44FE9FD124F6CA09512F8B`。S62、S175、S244 共 15 PASS，sliced=true blocking=true；未实机验证。
