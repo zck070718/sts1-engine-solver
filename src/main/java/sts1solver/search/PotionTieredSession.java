@@ -870,6 +870,7 @@ public final class PotionTieredSession {
     public boolean advance(long sliceMs) {
         // B170 follow-up: a sliced advance is one continuous sandbox window; World install/uninstall
         // nested pushes stay balanced via ConsoleMute depth. The solver.log file is not filtered.
+        sts1solver.mirror.SfxMute.beginSession();
         sts1solver.util.ConsoleMute.push();
         try {
             if (this.finished) {
@@ -918,6 +919,7 @@ public final class PotionTieredSession {
             }
             return this.finished;
         } finally {
+            sts1solver.mirror.SfxMute.endSession();
             sts1solver.util.ConsoleMute.pop();
         }
     }

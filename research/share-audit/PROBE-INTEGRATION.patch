@@ -1,0 +1,38 @@
+diff --git a/src/main/java/sts1solver/probe/Probe.java b/src/main/java/sts1solver/probe/Probe.java
+index 3e8f6e2..5028c54 100644
+--- a/src/main/java/sts1solver/probe/Probe.java
++++ b/src/main/java/sts1solver/probe/Probe.java
+@@ -14904,6 +14904,24 @@ Probe.core("S134 B84: a select screen opened by a power (Foresight scry) still g
+             }
+         });
+         Log.info("--- D. isolation: sandbox execution must not touch live ---");
++        Probe.step("S258 a primitive-field audit sees the red-flash write that leaked from obtainPotion", new Runnable(){
++            @Override
++            public void run() {
++                ShareAuditProbe.redFlashGate();
++            }
++        });
++        Probe.step("S259 a state audit sees The Bomb fuse counting down before any HP moves", new Runnable(){
++            @Override
++            public void run() {
++                ShareAuditProbe.bombGate();
++            }
++        });
++        Probe.step("S260 four-layer shared-state audit: write diff, fork oracle, read sites, verdict and cost", new Runnable(){
++            @Override
++            public void run() {
++                ShareAuditGate.all();
++            }
++        });
+         Probe.step("D1 three sandbox actions leave the live fight byte-identical", new Runnable(){
+ 
+             @Override
+@@ -18039,7 +18057,7 @@ private static void s78Write(File file, String text, long modified) {
+         return sb.append(']').toString();
+     }
+ 
+-    private static void check(boolean bl, String string, String string2) {
++    static void check(boolean bl, String string, String string2) {
+         if (bl) {
+             ++passed;
+         } else {

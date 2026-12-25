@@ -5078,6 +5078,7 @@ public final class Solver {
             // B170 follow-up: the whole sliced advance -- including candidate scans, hooks and logging --
             // is a sandbox window. ConsoleMute's depth keeps the inner World.install/uninstall pairs
             // balanced; solver.log (file) is unaffected, only the Swing console appender is silenced.
+            sts1solver.mirror.SfxMute.beginSession();
             sts1solver.util.ConsoleMute.push();
             try {
                 long sliceStart = System.nanoTime();
@@ -5113,6 +5114,7 @@ public final class Solver {
                 }
                 return this.finished;
             } finally {
+                sts1solver.mirror.SfxMute.endSession();
                 sts1solver.util.ConsoleMute.pop();
             }
         }
@@ -6276,6 +6278,7 @@ public final class Solver {
         public boolean advance(long l) {
             // B170 follow-up: a sliced advance is one continuous sandbox window; World install/uninstall
             // nested pushes stay balanced via ConsoleMute depth. The solver.log file is not filtered.
+            sts1solver.mirror.SfxMute.beginSession();
             sts1solver.util.ConsoleMute.push();
             try {
                 if (this.finished) {
@@ -6310,6 +6313,7 @@ public final class Solver {
                 this.finished = true;
                 return true;
             } finally {
+                sts1solver.mirror.SfxMute.endSession();
                 sts1solver.util.ConsoleMute.pop();
             }
         }

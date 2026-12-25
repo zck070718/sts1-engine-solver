@@ -105,6 +105,8 @@ public final class SfxMute {
     }
 
     private static boolean active;
+    /** Whole-search holds. The window begin/end calls intentionally do nothing while this is > 0. */
+    private static int sessionDepth;
     private static Object master;
     private static HashMap<String, Sfx> savedMap;
     private static ArrayList<?> savedFade;
@@ -142,6 +144,9 @@ public final class SfxMute {
     /** Opens the window. Not re-entrant: one sandbox at a time, always from the current state. */
     @SuppressWarnings("unchecked")
     public static void begin() {
+        if (sessionDepth > 0 && active) {
+            return;
+        }
         if (active) {
             end();
         }
@@ -176,6 +181,9 @@ public final class SfxMute {
 
     /** Closes the window and puts the live tables back. */
     public static void end() {
+        if (sessionDepth > 0 && active) {
+            return;
+        }
         lastPlayed = silent == null ? 0 : silent.plays;
         lastFades = droppedFades;
         try {
@@ -206,6 +214,9 @@ public final class SfxMute {
 
     /** Closes a window that was left open by a throwing search. Returns 1 when it had to. */
     public static int heal() {
+        if (sessionDepth > 0 && active) {
+            return 0;
+        }
         if (!active) {
             return 0;
         }
@@ -215,6 +226,37 @@ public final class SfxMute {
 
     public static boolean active() {
         return active;
+    }
+
+    /**
+     * Holds the mixer on the silent tables for a whole search, across every World.install window
+     * and the solver bookkeeping between them. Nests: QuickSession -> PortfolioSession ->
+     * PotionTieredSession -> Session only the first hold swaps the tables and only the last one
+     * restores them. Window begin/end/heal calls become no-ops while a hold is live, so a dropped
+     * uninstall cannot unmute the middle of a solve. The audio inside the window is the same as
+     * before; this closes the gaps around it.
+     */
+    public static void beginSession() {
+        if (sessionDepth == 0) {
+            begin();
+        }
+        sessionDepth++;
+    }
+
+    /** Releases one whole-search hold; the last one puts the live tables back. */
+    public static void endSession() {
+        if (sessionDepth == 0) {
+            return;
+        }
+        sessionDepth--;
+        if (sessionDepth == 0) {
+            end();
+        }
+    }
+
+    /** Whole-search holds currently active (diagnostics). */
+    public static int sessionDepth() {
+        return sessionDepth;
     }
 
     /** Plays the window absorbed (diagnostics for the gate). */

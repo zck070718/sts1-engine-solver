@@ -12243,7 +12243,70 @@ Probe.core("S134 B84: a select screen opened by a power (Foresight scry) still g
             }
         });
 
+        // S261: ChangeStateAction is gameplay (it changes the move, intent and hitbox), so it
+        // cannot be skipped. Its loadAnimation call, however, re-read the same Byrd atlas and
+        // JSON on every simulated state change. This gate checks the sandbox-only reuse cache:
+        // a hit shares SkeletonData but gives each creature its own Skeleton/AnimationState,
+        // different scales are separate entries, the atlas is retained past the window, and a
+        // call with no window installed never touches the cache.
+        Probe.core("S261 a sandbox state change reuses the Spine data but not the pose", new Runnable(){
+            @Override
+            public void run() {
+                try {
+                    String detail = sts1solver.probe.SpineCacheProbe.run();
+                    Probe.check(true, "S261 spine cache hit and isolation checks", detail);
+                } catch (Throwable t) {
+                    Log.warn("  S261 failed: " + t);
+                    Probe.check(false, "S261 spine cache hit and isolation checks", String.valueOf(t));
+                } finally {
+                    if (World.anyInstalled()) {
+                        World.forceRestore();
+                    }
+                }
+            }
+        });
+
         // B184: the escape hatch has to be a pure "off": the same fight must go back to the uniform
+
+        Probe.core("S262 potion sounds stay inside the sandbox and no bounce effect survives", new Runnable(){
+            @Override
+            public void run() {
+                try {
+                    String detail = sts1solver.probe.PotionAudioProbe.run();
+                    Probe.check(true, "S262 potion audio checks", detail);
+                } catch (Throwable t) {
+                    Log.warn("  S262 failed: " + t);
+                    Probe.check(false, "S262 potion audio checks", String.valueOf(t));
+                } finally {
+                    if (World.anyInstalled()) {
+                        World.forceRestore();
+                    }
+                }
+            }
+        });
+        Probe.core("S263 whole-session SfxMute hold survives World uninstall", new Runnable(){
+            @Override
+            public void run() {
+                try {
+                    Synthetic.Spec spec = new Synthetic.Spec();
+                    spec.seed = 9263L;
+                    spec.maxHealth = 200;
+                    spec.ascension = 0;
+                    spec.deck = new String[]{"Strike_R", "Defend_R"};
+                    Synthetic.build(spec, new Synthetic.SyntheticStep());
+                    String detail = sts1solver.probe.PotionAudioProbe.sessionHold(World.captureLive());
+                    Probe.check(true, "S263 session audio hold", detail);
+                } catch (Throwable t) {
+                    Log.warn("  S263 failed: " + t);
+                    Probe.check(false, "S263 session audio hold", String.valueOf(t));
+                } finally {
+                    if (World.anyInstalled()) {
+                        World.forceRestore();
+                    }
+                }
+            }
+        });
+
         // 0.05 s frame (60 updates for the 3 s action) with the plan never consulted. Without this a
         // future revert would have to be a rebuild, which is what made B183 expensive to undo.
         Probe.core("S252 search.frameTiers=off restores the uniform frame (B184)", new Runnable(){

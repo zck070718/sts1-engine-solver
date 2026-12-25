@@ -3413,3 +3413,14 @@ user m00005「查看最新日志，分析内存占用过大的原因」→ m0043
 - 创意工坊：条目 `3839053516`，上传退出码 0，日志 `D:\mods-workshop\upload-1.0.26.log` 含 `UploadingContent` 与 `Successfully updated workshop item!`；`content\sts1-engine-solver.jar` = 1,379,259 B，sha256 `84A5C17D5B48C890F2DB45F5CB4B6000384490DA3D44FE9FD124F6CA09512F8B`（与已安装/构建产物一致）。
 - `config.json`（GBK/936，无 BOM，6,142 B，sha256 `D3D42E38DD06DF9822210CE9043C608CCBBBCD49483B7D50816729BCC1642F04`，备份 `config.json.bak-20261225`）：`visibility=public`，description 当前版本行 1.0.25→1.0.26，`changeNote` 覆盖 X 费、药水红闪、UndoButtonMod、静音与分片。
 - `docs/WORKSHOP-DESCRIPTION.md` 补 1.0.26 的红闪/UndoButtonMod/静音/分片说明。未实机验收（门禁结果见上）。
+
+## 2026-12-25 自动审计器写进计划，移出 mod（不进发布）
+ - 用户 m02025：自动审计器不要放 mod 文件里，留在项目地址以后看能不能做到。计划写进 `docs/PLAN-SHARE-AUDIT.md`（四层原型、S260 的 32 PASS/0 FAIL 与 9 outcomes、NameTrap 误判、单字段约 223 ms / 当前克隆字段约 186 s、100× 路线 ≤1.86 s）；`docs/PLAN-ISOLATION.md` 第 13 节指向它。
+ - 5 个 audit/probe 原型文件移到 `research/share-audit/src/main/java/sts1solver/`，S260 报告与恢复补丁同目录；还原 `Probe.java` 的 S258–S260 注册和 `check` 可见性改动。
+ - 重新构建/安装 clean 1.0.26：153 源文件 / 582 条目 / 1,379,257 B，sha256 `E472D724F875A18A945344760EA1DC61E9E21182BFA45CCA1A10669438CACB46`；安装 jar 内 `sts1solver/audit/`、`ShareAudit*` 条目 0（原有 `probe/ActionAudit`、`probe/AuditProbe` 仍在，不属此原型）。未提交、未发布。
+
+## 2026-12-25 沙盒不等三异鸟 ChangeStateAction 的 Spine 加载（S261）
+ - 用户 m02310「那就不要等啊」→ 实测 ChangeStateAction.update 调 Byrd.changeState→AbstractCreature.loadAnimation，每次都 readSkeletonData 重读同一份 Byrd atlas/JSON；164 次 ChangeStateAction 占 189ms/44%。玩法字段（move/intent/hitbox）不能跳。
+ - 新 `mirror/SandboxSpineData` 仅在 World.anyInstalled 时缓存 TextureAtlas+SkeletonData（key=atlasUrl,jsonUrl,renderScale/effectiveScale；256 项/128MB 上限，命中仍各建 Skeleton/AnimationStateData/AnimationState）；`SandboxArt.retain` 把缓存 atlas 移出窗口 dispose；live 路径不命中。
+ - 3 Byrds 1500ms 单次对照：ChangeStateAction 189ms/164x→14ms/250x（约 20×，1.15→0.056ms/次），节点 1706→2131 (+25%)；另一轮 1958 节点、1520ms、9ms/222x。其余纯表现动作合计 <1ms，未盲跳动作。
+ - 新增 S261（SpineCacheProbe）：命中1次 created=1/reused=1、SkeletonData 共用但 Skeleton/AnimationStateData/AnimationState 各自新建、changeState走命中、0.9f单桶、窗口后 retained=2、live 加载不进缓存。clean 构建 155 源文件/588 条目/1,389,077 B，安装 jar sha256 `4B652A95FDD3518558C71E401A9E01B768F8AE6FD0DD0F3AE5B38DAE3048E00A`；最终 `run.ps1 -Gates S261` => AUTOTEST RESULT passed=1 failed=0。临时 CostProbe/SolverMod 的 cost-byrds 测量已还原；未提交、未发布。

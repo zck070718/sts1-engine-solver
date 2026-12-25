@@ -210,3 +210,16 @@ StaticWatch 比较相等、不写）。快照已关闭时 end() 写 null，Stati
 
 > 同类隔离缺口另见 `docs/PLAN-MOD-OBJECTS.md`（B192）：本文只处理「引擎/音频副作用」，**静态字段指向的活体内部状态**（如 `OstyManager.osty`）不在这套机制内，按该文档的 `StaticEntities`（引擎基类 + 图可达性，不特判 mod）方案处理。
 
+## 13. 共享对象自动审计（2026-12-25，延期；不进 mod）
+
+用户 m02025 决定：把「哪些共享字段能进候选白名单」的自动审计器写进计划，但**不要放进 mod 文件**，只留项目里看以后能不能做到。研究原型及 S260 报告已归档到 `research/share-audit/`（不在 `src/main/java`，不参与构建）；完整目标、四层原型、9 个用例、NameTrap 误判、成本与 100× 提速路线见 **`docs/PLAN-SHARE-AUDIT.md`**。
+
+已收尾：撤掉 `src/main/java` 里的 audit/probe 原型并还原 Probe 注册，重新构建/安装 clean 1.0.26；安装 jar 中 `sts1solver/audit/` 与 `ShareAudit*` 条目为 0。现行求解器不读任何自动白名单；先克隆更安全。
+
+## 14. 沙盒 `ChangeStateAction` 的 Spine 解析缓存（2026-12-25）
+
+用户 m02310「那就不要等啊」后实测：三异鸟的 `ChangeStateAction.update` 既改怪物 AI/意图/碰撞箱（玩法，不能跳），又由 `Byrd.changeState` 调 `AbstractCreature.loadAnimation`，每次重读同一份 atlas/JSON、建新的 Skeleton。`ChangeStateAction` 占 164 次调用 189ms（44%）。
+
+`mirror/SandboxSpineData` 只在 `World.anyInstalled()` 时按 `(atlasUrl,jsonUrl,Settings.renderScale/effectiveScale)` 缓存 `TextureAtlas + SkeletonData`：命中时仍 new 自己的 `Skeleton/AnimationStateData/AnimationState` 并写回四个字段，然后跳过原加载；不同的 scale 分桶。上限 256 项 / 128MB，超限就回落原加载。`SandboxArt.retain` 把缓存 atlas 移出每窗 dispose 的 OPEN，窗口结束后仍可用；无 window 的 live 调用完全不进缓存。
+
+实测 3 Byrds（1500ms 预算）：`ChangeStateAction` 189ms/164x→14ms/250x（约 1.15→0.056ms/次，约 20×），总节点 1706→2131（+25%）；第二轮对照 1958 节点/1520ms、`ChangeStateAction` 9ms/222x，承认是单次样本。其它动画动作合计不到 1ms，不盲跳；`ChangeStateAction`/`SetMoveAction` 不动玩法。S261 通过：命中/不同 scale 分桶/各自 pose/窗口后 atlas retained/窗口外 live 不进缓存。

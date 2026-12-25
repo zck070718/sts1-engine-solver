@@ -57,6 +57,13 @@ public final class SandboxArt {
     private static final IdentityHashMap<TextureAtlas, Boolean> OPEN =
             new IdentityHashMap<TextureAtlas, Boolean>();
 
+    /**
+     * Atlases handed to {@link SandboxSpineData} instead of being freed with the window. They
+     * outlive the window on purpose: that cache reuses the decoded atlas and its skeleton data.
+     */
+    private static final IdentityHashMap<TextureAtlas, Boolean> RETAINED =
+            new IdentityHashMap<TextureAtlas, Boolean>();
+
     private static long loaded;
     private static long disposed;
     private static Field atlasField;
@@ -92,6 +99,11 @@ public final class SandboxArt {
                 if (!(value instanceof TextureAtlas)) {
                     return;
                 }
+                if (RETAINED.containsKey((TextureAtlas) value)) {
+                    // Already handed to the spine cache by the first load's postfix; the retain
+                    // may run before or after this hook, so either ordering is enough.
+                    return;
+                }
                 if (OPEN.put((TextureAtlas) value, Boolean.TRUE) == null) {
                     loaded++;
                     if (loaded == 1 || loaded % 2000 == 0) {
@@ -111,6 +123,24 @@ public final class SandboxArt {
             atlasField = Reflect.find(AbstractCreature.class, "atlas");
         }
         return atlasField;
+    }
+
+    /**
+     * Stops the window from disposing an atlas the sandbox spine cache keeps for reuse. Called
+     * by {@code SandboxSpineData} after the first load of a key. The cache is deliberately only
+     * for sandbox loads: live game art never enters it.
+     */
+    public static void retain(TextureAtlas atlas) {
+        if (atlas == null) {
+            return;
+        }
+        OPEN.remove(atlas);
+        RETAINED.put(atlas, Boolean.TRUE);
+    }
+
+    /** Number of atlases kept by the sandbox spine cache rather than disposed with a window. */
+    public static int retained() {
+        return RETAINED.size();
     }
 
     /**
@@ -146,7 +176,7 @@ public final class SandboxArt {
     }
 
     public static String describe() {
-        return "loaded=" + loaded + " disposed=" + disposed;
+        return "loaded=" + loaded + " disposed=" + disposed + " retained=" + RETAINED.size();
     }
 
     /** True when every atlas a window loaded has been handed back. */
